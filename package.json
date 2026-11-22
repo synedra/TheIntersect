@@ -11,7 +11,9 @@
     "test:tmdb-auth": "node bin/test_tmdb_auth.js",
     "data:refresh-daily": "python3 bin/daily_refresh_data.py",
     "data:freshness": "python3 bin/daily_refresh_data.py --status-only",
-    "autocomplete:build-buckets": "python3 bin/build_autocomplete_buckets.py",
+    "autocomplete:build-entries": "python3 bin/build_autocomplete_buckets.py",
+    "autocomplete:build-prefix-buckets": "python3 bin/build_autocomplete_prefix_buckets.py",
+    "autocomplete:export-index": "python3 bin/export_autocomplete_index.py",
     "autocomplete:build-buckets:legacy": "node bin/build_autocomplete_buckets.js",
     "autocomplete:build-metadata-buckets": "node bin/build_autocomplete_metadata_buckets.js"
   },

@@ -34,7 +34,7 @@ node bin/setup_data.js   # Initialize Astra DB with pre-processed movie data
 ### Frontend (2 key files)
 
 - **`index.html`** (~1700 lines) — All HTML and CSS live here. Contains sidebar with search/filters, main content grid, modals (movie details, language selection, settings), and Flowise chatbot embed. Three content tabs: Movies | TV Shows | Board Games.
-- **`public/main.js`** (~1634 lines) — All frontend logic: search/filter chip management, API calls to Netlify functions, modal controls, TMDB auth flow, autocomplete from `public/autocomplete.json`, mobile sidebar toggle.
+- **`public/main.js`** — All frontend logic: search/filter chip management, API calls to Netlify functions, modal controls, TMDB auth flow, in-browser autocomplete index from `public/autocomplete-index.json`, mobile sidebar toggle.
 
 ### Backend (Netlify Functions)
 
@@ -73,5 +73,7 @@ Required in `.env` (see `.env.example`):
 - The frontend calls backend functions via `/.netlify/functions/astra?action=<action>&...` query parameters
 - All filter chips use AND logic — every active filter must match
 - Board games use a separate Astra DB keyspace from movies/TV
-- The `public/autocomplete.json` file powers search suggestions and is loaded once at startup
+- The `public/autocomplete-index.json` file (built by `npm run autocomplete:export-index`) powers instant in-browser search suggestions; the API handles the long tail
+- Server autocomplete is answered from `autocomplete_buckets` (hash-style point reads for common 3–5 char prefixes, built by `npm run autocomplete:build-prefix-buckets`) with `autocomplete_entries` as the selective fallback
+- Discover/main-page responses are cached in `localStorage` with stale-while-revalidate; empty responses are never cached (a hibernated Astra DB returns 503 `database_unavailable` instead)
 - Settings are persisted in `localStorage` (key: `appSettings`)

@@ -706,10 +706,101 @@ let selectedSuggestionIndex = -1;
 let autocompleteRequestSeq = 0;
 let autocompleteDebounceTimer = null;
 let autocompleteAbortController = null;
-let lastAutocompleteNetworkQuery = '';
-let lastAutocompleteNetworkAt = 0;
 const autocompleteCache = new Map();
 const AUTOCOMPLETE_MIN_QUERY_LEN = 3;
+
+// ==================== BROWSER AUTOCOMPLETE INDEX ====================
+// A compact top-popularity index (public/autocomplete-index.json) answers most
+// keystrokes instantly in the browser; the API is only consulted for the
+// long tail (rare names, books).
+
+const AUTOCOMPLETE_INDEX_URL = '/autocomplete-index.json';
+const AUTOCOMPLETE_INDEX_LS_KEY = 'autocompleteIndex:v1';
+const AUTOCOMPLETE_INDEX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+let autocompleteLocalIndex = null; // { media: [...], boardgames: [...] }
+
+function hydrateAutocompleteIndex(data) {
+  const types = Array.isArray(data?.types) ? data.types : [];
+  const hydrateList = (list) => (Array.isArray(list) ? list : []).map((row) => ({
+    type: types[row[0]] || 'movie',
+    id: row[1] || '',
+    name: row[2],
+    searchName: String(row[2] || '').toLowerCase(),
+    score: Number(row[3] || 0)
+  }));
+  return { media: hydrateList(data?.media), boardgames: hydrateList(data?.boardgames) };
+}
+
+async function loadAutocompleteIndex() {
+  try {
+    const raw = localStorage.getItem(AUTOCOMPLETE_INDEX_LS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.data && (Date.now() - parsed.ts) < AUTOCOMPLETE_INDEX_MAX_AGE_MS) {
+        autocompleteLocalIndex = hydrateAutocompleteIndex(parsed.data);
+        return;
+      }
+    }
+  } catch (_) { /* corrupted cache: fall through to network */ }
+
+  try {
+    const resp = await fetch(AUTOCOMPLETE_INDEX_URL);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    autocompleteLocalIndex = hydrateAutocompleteIndex(data);
+    try {
+      localStorage.setItem(AUTOCOMPLETE_INDEX_LS_KEY, JSON.stringify({ ts: Date.now(), data }));
+    } catch (_) { /* over quota; the in-memory copy still works for this session */ }
+  } catch (err) {
+    console.warn('[autocomplete] local index unavailable:', err?.message || err);
+  }
+}
+
+const AUTOCOMPLETE_SCOPE_TYPES = {
+  movies: new Set(['movie', 'person', 'genre']),
+  tvshows: new Set(['tv', 'person', 'genre']),
+  media: new Set(['movie', 'tv', 'person', 'genre']),
+  boardgames: new Set(['boardgame'])
+};
+
+function searchAutocompleteIndex(query, scope, limit = 10) {
+  if (!autocompleteLocalIndex || scope === 'books') return [];
+  const pool = scope === 'boardgames' ? autocompleteLocalIndex.boardgames : autocompleteLocalIndex.media;
+  const allowed = AUTOCOMPLETE_SCOPE_TYPES[scope] || AUTOCOMPLETE_SCOPE_TYPES.media;
+  const q = String(query || '').trim().toLowerCase();
+  if (q.length < AUTOCOMPLETE_MIN_QUERY_LEN) return [];
+
+  const starts = [];
+  const others = [];
+  for (const entry of pool) {
+    if (!allowed.has(entry.type)) continue;
+    if (entry.searchName.startsWith(q)) starts.push(entry);
+    else if (isTokenWindowPrefixMatch(entry.searchName, q) || entry.searchName.includes(q)) others.push(entry);
+  }
+  const byScore = (a, b) => b.score - a.score;
+  starts.sort(byScore);
+  others.sort(byScore);
+  return [...starts, ...others].slice(0, limit)
+    .map((e) => ({ type: e.type, id: e.id, name: e.name, title: e.name, score: e.score }));
+}
+
+function mergeAutocompleteRows(primary, secondary, limit = 10) {
+  const seen = new Set();
+  const out = [];
+  for (const row of [...(primary || []), ...(secondary || [])]) {
+    if (!row) continue;
+    const name = String(row.name || row.title || '').toLowerCase();
+    if (!name) continue;
+    const key = `${row.type || ''}:${name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+loadAutocompleteIndex();
 
 function tokenizeAutocompleteText(value) {
   return String(value || '')
@@ -843,12 +934,17 @@ async function fetchAutocompleteSuggestions(query, signal) {
   try {
     const data = await astraApi('autocomplete', { query: normalized, scope, limit: 10 }, { signal });
     const rows = Array.isArray(data?.results) ? data.results : [];
-    autocompleteCache.set(cacheKey, rows);
 
-    // Keep cache bounded.
-    if (autocompleteCache.size > 200) {
-      const firstKey = autocompleteCache.keys().next().value;
-      if (firstKey) autocompleteCache.delete(firstKey);
+    // Only cache real matches — an empty result may just mean the database
+    // was asleep, and must not stick for the rest of the session.
+    if (rows.length > 0) {
+      autocompleteCache.set(cacheKey, rows);
+
+      // Keep cache bounded.
+      if (autocompleteCache.size > 200) {
+        const firstKey = autocompleteCache.keys().next().value;
+        if (firstKey) autocompleteCache.delete(firstKey);
+      }
     }
 
     return rows;
@@ -868,37 +964,40 @@ async function showAutocomplete(query) {
     return;
   }
 
-  const localMatches = getLocalAutocompleteSuggestions(query);
+  const normalized = String(query || '').trim().toLowerCase();
+  const scope = searchMode.books
+    ? 'books'
+    : (searchMode.boardgames
+      ? 'boardgames'
+      : (searchMode.tvshows ? 'tvshows' : 'movies'));
+
+  // Instant local-first results: in-browser index + previously fetched rows.
+  const indexMatches = searchAutocompleteIndex(normalized, scope, 10);
+  const localMatches = mergeAutocompleteRows(indexMatches, getLocalAutocompleteSuggestions(normalized), 10);
   if (localMatches.length > 0) {
     renderAutocompleteSuggestions(localMatches, suggestionsDiv);
   }
 
-  const normalized = String(query || '').trim().toLowerCase();
-  const now = Date.now();
-  const isProgressiveQuery = normalized.startsWith(lastAutocompleteNetworkQuery);
-  const isTypingFast = (now - lastAutocompleteNetworkAt) < 220;
-
-  if (localMatches.length > 0 && (normalized.length <= 6 || (isProgressiveQuery && isTypingFast))) {
-    return;
-  }
+  // The local index fully answered this query: skip the network round trip.
+  if (indexMatches.length >= 10) return;
 
   const reqId = ++autocompleteRequestSeq;
   if (autocompleteAbortController) {
     try { autocompleteAbortController.abort(); } catch (_) {}
   }
   autocompleteAbortController = new AbortController();
-  lastAutocompleteNetworkQuery = normalized;
-  lastAutocompleteNetworkAt = now;
 
-  const matches = await fetchAutocompleteSuggestions(query, autocompleteAbortController.signal);
+  const serverMatches = await fetchAutocompleteSuggestions(query, autocompleteAbortController.signal);
   if (reqId !== autocompleteRequestSeq) return;
 
-  if (matches.length === 0) {
+  // Server rows are authoritative for ranking; local rows fill out the list.
+  const merged = mergeAutocompleteRows(serverMatches, localMatches, 10);
+  if (merged.length === 0) {
     suggestionsDiv.style.display = 'none';
     return;
   }
 
-  renderAutocompleteSuggestions(matches, suggestionsDiv);
+  renderAutocompleteSuggestions(merged, suggestionsDiv);
 }
 
 // Search input event handler
@@ -1597,6 +1696,13 @@ async function astraApi(action, params = {}, requestOptions = {}) {
     if (!response.ok) {
       const errorText = await response.text();
       console.error(`[astraApi] HTTP error: ${response.status}, response text:`, errorText);
+      let parsed = null;
+      try { parsed = JSON.parse(errorText); } catch (_) { /* non-JSON error body */ }
+      if (response.status === 503 || parsed?.error === 'database_unavailable') {
+        const err = new Error(parsed?.message || 'The database is waking up. Please try again in about 5 minutes.');
+        err.dbUnavailable = true;
+        throw err;
+      }
       throw new Error(`HTTP error! status: ${response.status}, body: ${errorText}`);
     }
 
@@ -1886,6 +1992,79 @@ function renderPagination(page, totalPages = 1, totalResults = null, hasMore = f
   });
 }
 
+// ==================== MAIN PAGE CACHE (stale-while-revalidate) ====================
+// Fresh cache: serve it as-is. Stale cache: serve it immediately, then refresh
+// in the background. No cache + database asleep: show a friendly retry message.
+
+const PAGE_CACHE_PREFIX = 'pageCache:v1:';
+const PAGE_CACHE_FRESH_MS = 5 * 60 * 1000;
+const PAGE_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+let loadPageSeq = 0;
+
+function pageCacheKey(params) {
+  return `${PAGE_CACHE_PREFIX}${params.content_types}:${params.page}:${params.page_size}`;
+}
+
+function readPageCache(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed?.data?.results) || parsed.data.results.length === 0) return null;
+    if ((Date.now() - parsed.ts) > PAGE_CACHE_MAX_AGE_MS) {
+      localStorage.removeItem(key);
+      return null;
+    }
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writePageCache(key, data) {
+  // Never cache empty pages — they may just mean the database was asleep.
+  if (!Array.isArray(data?.results) || data.results.length === 0) return;
+  const payload = JSON.stringify({ ts: Date.now(), data });
+  try {
+    localStorage.setItem(key, payload);
+  } catch (_) {
+    // Quota exceeded: drop existing page cache entries and retry once.
+    try {
+      for (const k of Object.keys(localStorage)) {
+        if (k.startsWith(PAGE_CACHE_PREFIX)) localStorage.removeItem(k);
+      }
+      localStorage.setItem(key, payload);
+    } catch (_) { /* give up quietly */ }
+  }
+}
+
+async function fetchDiscoverCached(params, onBackgroundRefresh) {
+  // Only the first page (the "main page" view) is worth persisting.
+  const cacheable = String(params.page) === '1';
+  const key = pageCacheKey(params);
+
+  if (cacheable) {
+    const cached = readPageCache(key);
+    if (cached) {
+      if ((Date.now() - cached.ts) > PAGE_CACHE_FRESH_MS) {
+        astraApi('discover', params)
+          .then((fresh) => {
+            if (Array.isArray(fresh?.results) && fresh.results.length > 0) {
+              writePageCache(key, fresh);
+              onBackgroundRefresh?.(fresh);
+            }
+          })
+          .catch((err) => console.warn('[pageCache] background refresh failed:', err?.message || err));
+      }
+      return cached.data;
+    }
+  }
+
+  const data = await astraApi('discover', params);
+  if (cacheable) writePageCache(key, data);
+  return data;
+}
+
 async function loadPage(page = 1) {
   console.log('[LoadPage] ===== LOADPAGE CALLED =====');
   console.log('[LoadPage] contentMode:', contentMode);
@@ -1893,6 +2072,7 @@ async function loadPage(page = 1) {
   console.log('[LoadPage] selectedProviders:', Array.from(selectedProviders));
 
   currentPage = page;
+  const pageLoadToken = ++loadPageSeq;
   updateSearchSummary();
   const output = document.getElementById("output");
   const existingPagination = document.getElementById("pagination");
@@ -1905,6 +2085,23 @@ async function loadPage(page = 1) {
     let results = [];
     let data;
     const activeQuery = String(currentQuery || '').trim();
+
+    const renderDiscoverData = (d) => {
+      const rows = (d && d.results) ? d.results : [];
+      renderGrid(rows);
+      renderPagination(
+        Number(d?.page || currentPage),
+        Number(d?.total_pages || 1),
+        Number(d?.total_results ?? rows.length),
+        !!d?.has_more,
+        Number(d?.estimated_total_results)
+      );
+    };
+    // Re-render quietly when a stale cached page finishes refreshing,
+    // but only if the user hasn't navigated away in the meantime.
+    const onDiscoverRefresh = (fresh) => {
+      if (pageLoadToken === loadPageSeq) renderDiscoverData(fresh);
+    };
 
     // --- FIX: Only one of boardgames or (movies/tvshows) can be enabled ---
     if (searchMode.boardgames) {
@@ -2008,18 +2205,10 @@ async function loadPage(page = 1) {
           Number(dataBG?.estimated_total_results)
         );
       } else {
-        // Use discover for browsing
+        // Use discover for browsing (served from local cache when available)
         const params = { sort: "usersrated", sort_order: "desc", content_types: "boardgames", page: String(currentPage), page_size: String(PAGE_SIZE) };
-        const dataBG = await astraApi("discover", params);
-        results = (dataBG && dataBG.results) ? dataBG.results : [];
-        renderGrid(results);
-        renderPagination(
-          Number(dataBG?.page || currentPage),
-          Number(dataBG?.total_pages || 1),
-          Number(dataBG?.total_results ?? results.length),
-          !!dataBG?.has_more,
-          Number(dataBG?.estimated_total_results)
-        );
+        const dataBG = await fetchDiscoverCached(params, onDiscoverRefresh);
+        renderDiscoverData(dataBG);
       }
       window.scrollTo({ top: 0, behavior: "smooth" });
       return;
@@ -2079,13 +2268,13 @@ async function loadPage(page = 1) {
         dataCombined = await astraApi("search", params);
         results = dataCombined?.results || [];
       } else {
-        dataCombined = await astraApi("discover", {
+        dataCombined = await fetchDiscoverCached({
           sort: "popularity",
           sort_order: "desc",
           content_types: contentTypesValue,
           page: String(currentPage),
           page_size: String(PAGE_SIZE)
-        });
+        }, onDiscoverRefresh);
         results = dataCombined?.results || [];
       }
     }
@@ -2105,8 +2294,108 @@ async function loadPage(page = 1) {
     const pagination = document.getElementById("pagination");
     if (pagination) pagination.remove();
     if (output) {
-      output.textContent = "Error loading content. Please try again.";
+      if (error?.dbUnavailable) {
+        output.innerHTML = `
+          <div style="text-align:center; padding:60px 20px;">
+            <div style="font-size:2.5rem;">💤</div>
+            <h3 style="margin:12px 0 8px;">The database is waking up</h3>
+            <p style="opacity:0.8;">Please try again in about 5 minutes.</p>
+          </div>`;
+      } else {
+        output.textContent = "Error loading content. Please try again.";
+      }
     }
+  }
+}
+
+// Adds an "i" button after each person name we have a profile for.
+async function decoratePersonInfo(root) {
+  const targets = Array.from(root.querySelectorAll('.cast-link[data-name], .crew-pill[data-name], .author-pill[data-name]'));
+  const names = [...new Set(targets.map(t => (t.dataset.name || '').trim().toLowerCase()).filter(Boolean))];
+  if (!names.length) return;
+  let people = {};
+  try {
+    for (let i = 0; i < names.length; i += 60) {
+      const data = await astraApi('person_lookup', { names: names.slice(i, i + 60).join('|') });
+      Object.assign(people, data?.people || {});
+    }
+  } catch (e) {
+    return;
+  }
+  targets.forEach(el => {
+    const match = people[(el.dataset.name || '').trim().toLowerCase()];
+    if (!match || el.nextElementSibling?.classList.contains('personInfoBtn')) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'personInfoBtn';
+    btn.textContent = 'i';
+    btn.title = `About ${match.name}`;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openPersonModal(match.id);
+    });
+    el.insertAdjacentElement('afterend', btn);
+  });
+}
+
+async function openPersonModal(personId) {
+  openModal();
+  modalTitle.textContent = 'Loading…';
+  modalSubtitle.textContent = '';
+  modalBody.innerHTML = '';
+  try {
+    const data = await astraApi('person_details', { id: personId });
+    const p = data?.person;
+    if (!p) throw new Error('Person not found');
+    modalTitle.textContent = p.name;
+    const fmt = (d) => d ? new Date(d + 'T00:00:00').toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' }) : '';
+    const life = [p.birthday ? `Born ${fmt(p.birthday)}` : '', p.deathday ? `Died ${fmt(p.deathday)}` : ''].filter(Boolean).join(' • ');
+    modalSubtitle.textContent = [p.known_for_department, p.place_of_birth].filter(Boolean).join(' • ');
+    const photoUrl = p.profile_path ? `https://image.tmdb.org/t/p/w342${p.profile_path}` : (p.image_url || '');
+    const photo = photoUrl
+      ? `<img src="${escapeHtml(photoUrl)}" alt="${escapeHtml(p.name)}" style="width:100%; border-radius:12px;">`
+      : '';
+    const links = [
+      p.imdb_id ? `<a href="https://www.imdb.com/name/${escapeHtml(p.imdb_id)}" target="_blank" rel="noopener noreferrer">IMDb</a>` : '',
+      p.tmdb_id ? `<a href="https://www.themoviedb.org/person/${p.tmdb_id}" target="_blank" rel="noopener noreferrer">TMDB</a>` : '',
+      p.hardcover_url ? `<a href="${escapeHtml(p.hardcover_url)}" target="_blank" rel="noopener noreferrer">Hardcover</a>` : '',
+      p.homepage ? `<a href="${escapeHtml(p.homepage)}" target="_blank" rel="noopener noreferrer">Website</a>` : ''
+    ].filter(Boolean).join(' • ');
+    const creditPill = (c, extra) => `<span class="pill personCredit" data-id="${c.id}" data-type="${c.type}" style="cursor:pointer;">${escapeHtml(c.title)}${c.year ? ` (${escapeHtml(c.year)})` : ''}${extra ? ` <span class="subtle">· ${escapeHtml(extra)}</span>` : ''}</span>`;
+    const castCredits = (p.cast_credits || []);
+    const crewCredits = (p.crew_credits || []);
+    const section = (title, count, shown, html) => html
+      ? `<div class="sectionTitle">${title}${count > shown ? ` <span class="subtle">(top ${shown} of ${count})</span>` : ''}</div><div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">${html}</div>`
+      : '';
+    modalBody.innerHTML = `
+      <div class="poster">${photo}</div>
+      <div>
+        ${life ? `<div class="subtle" style="margin-bottom:8px;">${escapeHtml(life)}</div>` : ''}
+        ${links ? `<div style="margin-bottom:8px; font-size:13px;">${links}</div>` : ''}
+        ${p.biography ? `<div class="sectionTitle" style="margin-top:0;">Biography</div><p style="white-space:pre-line; line-height:1.5;">${escapeHtml(p.biography)}</p>` : ''}
+        ${section('Acting', p.cast_credit_count || castCredits.length, castCredits.length, castCredits.map(c => creditPill(c, c.character)).join(''))}
+        ${section('Crew', p.crew_credit_count || crewCredits.length, crewCredits.length, crewCredits.map(c => creditPill(c, c.job)).join(''))}
+        <div style="margin-top:16px; display:flex; gap:8px; flex-wrap:wrap;">
+          ${(p.roles || []).some(r => r !== 'author') || p.cast_credit_count || p.crew_credit_count ? `<button type="button" class="personSearchBtn pill" style="cursor:pointer;">Search movies/TV with ${escapeHtml(p.name)}</button>` : ''}
+          ${(p.roles || []).includes('author') ? `<button type="button" class="personBooksBtn pill" style="cursor:pointer;">Search books by ${escapeHtml(p.name)}${p.books_count ? ` (${p.books_count})` : ''}</button>` : ''}
+        </div>
+      </div>
+    `;
+    modalBody.querySelectorAll('.personCredit').forEach(el => {
+      el.addEventListener('click', () => openMovieModal(el.dataset.id, el.dataset.type === 'tv' ? 'tvshow' : 'movie'));
+    });
+    modalBody.querySelector('.personBooksBtn')?.addEventListener('click', () => {
+      addAuthorFilter(p.name);
+    });
+    modalBody.querySelector('.personSearchBtn')?.addEventListener('click', () => {
+      addFilter('person', p.name, p.name);
+      renderChips();
+      loadPage(1);
+      closeModal();
+    });
+  } catch (e) {
+    modalTitle.textContent = 'Person not found';
+    modalBody.innerHTML = '<div class="subtle">No profile available.</div>';
   }
 }
 
@@ -2819,6 +3108,8 @@ async function openMovieModal(movieId, contentType = 'movie') {
         closeModal();
       });
     });
+
+    decoratePersonInfo(modalBody);
     
     modalBody.querySelectorAll(".provider-row").forEach(row => {
       row.style.cursor = 'pointer';
@@ -3138,7 +3429,7 @@ function renderBookModal(book, bookId) {
   modalSubtitle.textContent = subtitleParts;
 
   const pills = (items, cls, label = '') => (Array.isArray(items) ? items : [])
-    .map(v => `<span class="pill ${cls}" title="${label}" style="cursor:pointer;">${escapeHtml(v)}</span>`).join(' ');
+    .map(v => `<span class="pill ${cls}" data-name="${escapeHtml(v)}" title="${label}" style="cursor:pointer;">${escapeHtml(v)}</span>`).join(' ');
   const authors = pills(book.authors, 'author-pill', 'Author');
   const genres = pills((book.genres || []).slice(0, 8), 'category-pill', 'Genre');
   const tags = pills((book.tags || []).slice(0, 12), 'tag-pill', 'Keyword');
@@ -3174,6 +3465,7 @@ function renderBookModal(book, bookId) {
   `;
 
   modalBody.querySelectorAll('.author-pill').forEach(el => el.addEventListener('click', () => addAuthorFilter(el.textContent)));
+  decoratePersonInfo(modalBody);
   modalBody.querySelectorAll('.category-pill').forEach(el => el.addEventListener('click', () => addGenreFilter(el.textContent)));
   modalBody.querySelectorAll('.tag-pill, .mood-pill, .series-pill').forEach(el => el.addEventListener('click', () => addKeywordFilter(el.textContent)));
 

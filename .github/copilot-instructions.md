@@ -21,7 +21,7 @@
 - `astra.js?action=search` has priority logic: exact selected IDs -> exact title/name -> vector/filtered retrieval.
 - Filter chips are ANDed; list-like filters are deduped and normalized.
 - Genre/discover queries use in-memory cache (TTL behavior is intentional).
-- `action=autocomplete` uses layered fallbacks: `autocomplete_entries` -> `autocomplete_buckets` -> scan fallback.
+- `action=autocomplete` uses layered fallbacks: `autocomplete_buckets` (point reads for common 3-5 char prefixes) -> `autocomplete_entries` (selective prefix match); empty responses are never cached.
 
 ## Developer workflows (actual project usage)
 - Install/build:

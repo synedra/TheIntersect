@@ -18,8 +18,6 @@ let genreCache = {};
 const AUTOCOMPLETE_CACHE_TTL_MS = 20_000;
 const AUTOCOMPLETE_MIN_QUERY_LEN = 3;
 const autocompleteResponseCache = new Map();
-// Keep disabled unless the collection is explicitly repaired.
-let autocompleteEntriesUnavailable = true;
 
 function getAutocompleteCacheKey({ scope, query, limit }) {
   return `${scope}:${query}:${limit}`;
@@ -36,6 +34,10 @@ function getCachedAutocomplete(cacheKey) {
 }
 
 function setCachedAutocomplete(cacheKey, payload) {
+  // Never cache empty payloads: they may be the product of a hibernated
+  // database rather than a true negative.
+  if (!Array.isArray(payload?.results) || payload.results.length === 0) return;
+
   autocompleteResponseCache.set(cacheKey, {
     ts: Date.now(),
     payload
@@ -45,6 +47,24 @@ function setCachedAutocomplete(cacheKey, payload) {
     const oldestKey = autocompleteResponseCache.keys().next().value;
     if (oldestKey) autocompleteResponseCache.delete(oldestKey);
   }
+}
+
+// Hibernated/paused Astra databases surface as timeouts and connection errors.
+function isDbUnavailableError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return /timed? ?out|timeout|econn|socket|network|fetch failed|service unavailable|unavailable|hibernat|resum|503|getaddrinfo/.test(msg);
+}
+
+function dbUnavailableResponse() {
+  return {
+    statusCode: 503,
+    headers: { 'Retry-After': '300' },
+    body: JSON.stringify({
+      error: 'database_unavailable',
+      message: 'The database is waking up. Please try again in about 5 minutes.',
+      retry_after_seconds: 300
+    })
+  };
 }
 
 function normalizeAutocompleteQuery(value) {
@@ -244,7 +264,6 @@ export async function handler(event) {
   const moviesCollection = db.collection('movies2026');
   const autocompleteEntriesCollection = db.collection('autocomplete_entries');
   const autocompleteBucketsCollection = db.collection('autocomplete_buckets');
-  const maintenanceMetadataCollection = db.collection('maintenance_metadata');
 
   try {
     switch (action) {
@@ -830,8 +849,9 @@ export async function handler(event) {
 
         const resultsResponse = buildPagedResponse(searchResults, totalResults);
 
-        // Cache if this was a bare genre search
-        if (genreCacheKey) {
+        // Cache if this was a bare genre search (never cache empty results —
+        // they may be the product of a hibernated database).
+        if (genreCacheKey && Array.isArray(resultsResponse.results) && resultsResponse.results.length > 0) {
              genreCache[genreCacheKey] = {
                  timestamp: Date.now(),
                  data: resultsResponse
@@ -940,7 +960,7 @@ export async function handler(event) {
 
         const cacheKey = `discover:${contentTypes.sort().join(',')}:${page}:${pageSize}`;
         const now = Date.now();
-        const TTL = 60 * 1000; // 1 minute cache for testing
+        const TTL = 60 * 60 * 1000; // 1 hour
         if (discoverCache[cacheKey] && (now - discoverCache[cacheKey].timestamp < TTL)) {
             console.log(`[Cache] Serving discover results from cache for key: ${cacheKey}`);
             return { statusCode: 200, body: JSON.stringify(discoverCache[cacheKey].data) };
@@ -951,6 +971,8 @@ export async function handler(event) {
         const allResults = [];
         let totalResults = 0;
         let estimatedTotalResults = 0;
+        let collectionErrors = 0;
+        let lastCollectionError = null;
 
         console.log(`[Discover] Starting query for ${collections.length} collections:`, collections.map(c => c.name));
         console.log(`[Discover] Parameters - page: ${page}, pageSize: ${pageSize}, fetchLimit: ${fetchLimit}, minPopularity: ${minPopularity}`);
@@ -1026,10 +1048,20 @@ export async function handler(event) {
             console.log(`[Discover] ${collInfo.name} - Total processing time: ${totalTime}ms`);
           } catch (e) {
             const totalTime = Date.now() - startTime;
+            collectionErrors += 1;
+            lastCollectionError = e;
             console.error(`[Discover] ${collInfo.name} - ERROR after ${totalTime}ms:`, e);
             console.error(`[Discover] ${collInfo.name} - Error message:`, e.message);
             console.error(`[Discover] ${collInfo.name} - Error stack:`, e.stack);
           }
+        }
+
+        // Every collection failed and we have nothing to show: surface the outage
+        // instead of returning (and caching) a bogus empty page.
+        if (allResults.length === 0 && collectionErrors > 0) {
+          console.error('[Discover] All collections failed; returning database_unavailable');
+          if (isDbUnavailableError(lastCollectionError)) return dbUnavailableResponse();
+          return { statusCode: 500, body: JSON.stringify({ error: lastCollectionError?.message || 'Discover failed' }) };
         }
 
         console.log(`[Discover] All collections queried. Total results before sorting: ${allResults.length}`);
@@ -1068,10 +1100,13 @@ export async function handler(event) {
           has_more: hasMore
         };
 
-        discoverCache[cacheKey] = {
-            timestamp: now,
-            data: responseData
-        };
+        // Only cache pages that actually have content.
+        if (responseData.results.length > 0) {
+          discoverCache[cacheKey] = {
+              timestamp: now,
+              data: responseData
+          };
+        }
 
         const totalDiscoverTime = Date.now() - discoverStartTime;
         console.log(`[Discover] COMPLETE - Total time: ${totalDiscoverTime}ms, Returned ${responseData.results.length} results`);
@@ -1172,8 +1207,99 @@ export async function handler(event) {
             return { statusCode: 200, body: JSON.stringify(payload) };
           };
 
-          // Preferred path: dedicated autocomplete entries collection.
-          {
+          // Shared rank/shape helper used by the bucket paths below.
+          const rankAndDedupe = (rows, queryCandidate) => {
+            const starts = [];
+            const contains = [];
+            for (const row of rows) {
+              if (!row) continue;
+              if (allowedTypes && !allowedTypes.has(String(row.type || '').toLowerCase())) continue;
+              const searchName = String(row.searchName || row.name || row.title || '').toLowerCase();
+              if (!searchName) continue;
+              const flags = getAutocompleteLexicalFlags(searchName, queryCandidate);
+              if (flags.starts) starts.push(row);
+              else if (flags.tokenPrefix || flags.contains) contains.push(row);
+            }
+            const byScore = (a, b) => {
+              const scoreDelta = Number(b.score || 0) - Number(a.score || 0);
+              if (scoreDelta !== 0) return scoreDelta;
+              const popDelta = Number(b.popularity || 0) - Number(a.popularity || 0);
+              if (popDelta !== 0) return popDelta;
+              return Number(a.boardgamerank || Number.MAX_SAFE_INTEGER) - Number(b.boardgamerank || Number.MAX_SAFE_INTEGER);
+            };
+            starts.sort(byScore);
+            contains.sort(byScore);
+            const dedup = new Set();
+            const results = [];
+            for (const row of [...starts, ...contains]) {
+              const key = `${row.type}:${String(row.id || '')}:${String(row.name || '').toLowerCase()}`;
+              if (dedup.has(key)) continue;
+              dedup.add(key);
+              results.push({
+                type: row.type,
+                id: row.id,
+                name: row.name,
+                title: row.name,
+                score: row.score,
+                popularity: row.popularity,
+                boardgamerank: row.boardgamerank
+              });
+              if (results.length >= limit) break;
+            }
+            return results;
+          };
+
+          // PRIORITY #1: precomputed prefix buckets — hash-style point reads by _id.
+          // Buckets only exist for common 3-5 char prefixes; a miss means the
+          // entries lookup below will be selective and therefore fast anyway.
+          const BUCKET_MAX_PREFIX_LEN = 5;
+          const bucketScopes = requestedScope === 'all'
+            ? ['media', 'boardgames']
+            : storageScopes.filter((s) => s !== 'all');
+          let bucketPartialRows = [];
+          try {
+            const bucketIds = new Set();
+            for (const queryCandidate of queryVariants) {
+              const p = queryCandidate.slice(0, BUCKET_MAX_PREFIX_LEN).trim();
+              if (p.length >= AUTOCOMPLETE_MIN_QUERY_LEN) {
+                for (const s of bucketScopes) bucketIds.add(`${s}:${p}`);
+              }
+            }
+            if (bucketIds.size > 0) {
+              const buckets = await Promise.all(
+                Array.from(bucketIds).map((id) => autocompleteBucketsCollection.findOne({ _id: id }))
+              );
+              const bucketRows = buckets
+                .filter((b) => b && Array.isArray(b.items))
+                .flatMap((b) => b.items);
+
+              if (bucketRows.length > 0) {
+                // Variants are ordered by precision: the first one that matches wins.
+                let best = [];
+                let matchedVariantIndex = -1;
+                for (let vi = 0; vi < queryVariants.length; vi += 1) {
+                  const results = rankAndDedupe(bucketRows, queryVariants[vi]);
+                  if (results.length > 0) {
+                    best = results;
+                    matchedVariantIndex = vi;
+                    break;
+                  }
+                }
+                // Only the literal query is authoritative; looser variant matches
+                // are kept as partials and merged with the entries lookup below.
+                if (matchedVariantIndex === 0
+                    && (best.length >= limit || query.length <= BUCKET_MAX_PREFIX_LEN)) {
+                  return returnAutocomplete({ results: best, source: 'astra-buckets' });
+                }
+                bucketPartialRows = bucketRows;
+              }
+            }
+          } catch (e) {
+            console.warn('[autocomplete] bucket lookup failed; trying entries:', e?.message || e);
+          }
+
+          // PRIORITY #2: dedicated autocomplete entries collection. Selective
+          // prefixes are fast; common prefixes were already served by buckets.
           try {
             const scopeFilter = requestedScope === 'all'
               ? { $in: ['all', 'media', 'boardgames'] }
@@ -1192,10 +1318,22 @@ export async function handler(event) {
                 return autocompleteEntriesCollection.find(filter, { limit: 1000, projection }).toArray();
               }
             };
-            // A name-start match is most precise; only widen to a word-prefix match when it comes up short.
-            entryRows = await lookup(query.slice(0, 16).trim());
-            if (entryRows.length < limit && firstToken.slice(0, 8) !== query.slice(0, 16).trim()) {
-              entryRows = entryRows.concat(await lookup(firstToken.slice(0, 8)));
+            // Precise name-start lookup first. Only fall back to a single-token
+            // lookup when it finds nothing, and use the longest token: short
+            // leading words like "the" match too many rows to scan.
+            const nameKey = query.slice(0, 16).trim();
+            entryRows = await lookup(nameKey);
+            if (entryRows.length === 0) {
+              const tokens = query.split(' ').filter((t) => t.length >= 4);
+              tokens.sort((a, b) => b.length - a.length);
+              const tokenKey = (tokens[0] || firstToken).slice(0, 8);
+              if (tokenKey && tokenKey !== nameKey) {
+                entryRows = await lookup(tokenKey);
+              }
+            }
+            // Fold in any partial bucket hits so popular matches rank alongside.
+            if (bucketPartialRows.length > 0) {
+              entryRows = bucketPartialRows.concat(entryRows);
             }
 
             if (entryRows.length > 0) {
@@ -1246,119 +1384,17 @@ export async function handler(event) {
               }
             }
           } catch (e) {
-            autocompleteEntriesUnavailable = true;
-            console.warn('[autocomplete] entries lookup failed; trying next fallback:', e?.message || e);
-          }
+            console.warn('[autocomplete] entries lookup failed:', e?.message || e);
           }
 
-          // Preferred path: prefix bucket lookup in Astra collection.
-          for (const queryCandidate of queryVariants) {
-            let bucket = null;
-            try {
-              const maxBucketPrefixLen = Math.min(8, queryCandidate.length);
-              for (let len = maxBucketPrefixLen; len >= 2 && !bucket; len -= 1) {
-                const p = queryCandidate.slice(0, len);
-                for (const s of storageScopes) {
-                  // eslint-disable-next-line no-await-in-loop
-                  bucket = await autocompleteBucketsCollection.findOne({ _id: `${s}:${p}` });
-                  if (bucket) break;
-                }
-                if (!bucket && !storageScopes.includes('all')) {
-                  // eslint-disable-next-line no-await-in-loop
-                  bucket = await autocompleteBucketsCollection.findOne({ _id: `all:${p}` });
-                }
-              }
-            } catch (e) {
-              console.warn('[autocomplete] bucket lookup failed:', e?.message || e);
-            }
-
-            if (bucket && Array.isArray(bucket.items)) {
-              const filteredItems = bucket.items.filter((item) => {
-                if (allowedTypes && !allowedTypes.has(String(item?.type || '').toLowerCase())) return false;
-                const flags = getAutocompleteLexicalFlags(item?.name || '', queryCandidate);
-                return flags.starts || flags.tokenPrefix || flags.contains;
-              });
-
-              const results = filteredItems
-                .slice()
-                .sort((a, b) => {
-                  const af = getAutocompleteLexicalFlags(a?.name || '', queryCandidate);
-                  const bf = getAutocompleteLexicalFlags(b?.name || '', queryCandidate);
-                  if (af.starts !== bf.starts) return af.starts ? -1 : 1;
-                  if (af.tokenPrefix !== bf.tokenPrefix) return af.tokenPrefix ? -1 : 1;
-                  if (af.contains !== bf.contains) return af.contains ? -1 : 1;
-                  return Number(b?.score || 0) - Number(a?.score || 0);
-                })
-                .slice(0, limit)
-                .map((item) => ({
-                  type: item.type,
-                  id: item.id,
-                  name: item.name,
-                  title: item.name,
-                  score: item.score,
-                  popularity: item.popularity,
-                  boardgamerank: item.boardgamerank
-                }));
-
+          // Entries found nothing: fall back to whatever the buckets matched.
+          if (bucketPartialRows.length > 0) {
+            for (const queryCandidate of queryVariants) {
+              const results = rankAndDedupe(bucketPartialRows, queryCandidate);
               if (results.length > 0) {
                 return returnAutocomplete({ results, source: 'astra-buckets' });
               }
             }
-          }
-
-          // Alternate prefix-bucket path stored in maintenance metadata.
-          try {
-            for (const queryCandidate of queryVariants) {
-              let mdBucket = null;
-              const maxBucketPrefixLen = Math.min(8, queryCandidate.length);
-              for (let len = maxBucketPrefixLen; len >= 2 && !mdBucket; len -= 1) {
-                const p = queryCandidate.slice(0, len);
-                for (const s of storageScopes) {
-                  // eslint-disable-next-line no-await-in-loop
-                  mdBucket = await maintenanceMetadataCollection.findOne({ _id: `autocomplete_bucket:${s}:${p}` });
-                  if (mdBucket) break;
-                }
-                if (!mdBucket && !storageScopes.includes('all')) {
-                  // eslint-disable-next-line no-await-in-loop
-                  mdBucket = await maintenanceMetadataCollection.findOne({ _id: `autocomplete_bucket:all:${p}` });
-                }
-              }
-
-              if (mdBucket && Array.isArray(mdBucket.items)) {
-                const filteredItems = mdBucket.items.filter((item) => {
-                  if (allowedTypes && !allowedTypes.has(String(item?.type || '').toLowerCase())) return false;
-                  const flags = getAutocompleteLexicalFlags(item?.name || '', queryCandidate);
-                  return flags.starts || flags.tokenPrefix || flags.contains;
-                });
-
-                const results = filteredItems
-                  .slice()
-                  .sort((a, b) => {
-                    const af = getAutocompleteLexicalFlags(a?.name || '', queryCandidate);
-                    const bf = getAutocompleteLexicalFlags(b?.name || '', queryCandidate);
-                    if (af.starts !== bf.starts) return af.starts ? -1 : 1;
-                    if (af.tokenPrefix !== bf.tokenPrefix) return af.tokenPrefix ? -1 : 1;
-                    if (af.contains !== bf.contains) return af.contains ? -1 : 1;
-                    return Number(b?.score || 0) - Number(a?.score || 0);
-                  })
-                  .slice(0, limit)
-                  .map((item) => ({
-                    type: item.type,
-                    id: item.id,
-                    name: item.name,
-                    title: item.name,
-                    score: item.score,
-                    popularity: item.popularity,
-                    boardgamerank: item.boardgamerank
-                  }));
-
-                if (results.length > 0) {
-                  return returnAutocomplete({ results, source: 'astra-metadata-buckets' });
-                }
-              }
-            }
-          } catch (e) {
-            console.warn('[autocomplete] metadata bucket lookup failed:', e?.message || e);
           }
 
           // Optional semantic fallback (disabled by default for pure lexical autocomplete).
@@ -1741,11 +1777,40 @@ export async function handler(event) {
         }
       }
 
+      case "person_lookup": {
+        const names = String(qs.names || "").split("|").map(n => n.trim().toLowerCase()).filter(Boolean).slice(0, 60);
+        if (!names.length) return { statusCode: 200, body: JSON.stringify({ people: {} }) };
+        const docs = await db.collection('people2026')
+          .find({ name_lower: { $in: names } }, { projection: { name: 1, name_lower: 1, popularity: 1 } })
+          .toArray();
+        const people = {};
+        for (const d of docs) {
+          if (!people[d.name_lower] || (d.popularity || 0) > (people[d.name_lower].popularity || 0)) {
+            people[d.name_lower] = { id: d._id, name: d.name, popularity: d.popularity || 0 };
+          }
+        }
+        return { statusCode: 200, body: JSON.stringify({ people }) };
+      }
+
+      case "person_details": {
+        const people = db.collection('people2026');
+        let person = null;
+        if (qs.id) person = await people.findOne({ _id: String(qs.id) }, { projection: { $vector: 0 } });
+        else if (qs.name) {
+          const matches = await people.find({ name_lower: String(qs.name).trim().toLowerCase() }, { projection: { $vector: 0 } }).toArray();
+          matches.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+          person = matches[0] || null;
+        }
+        if (!person) return { statusCode: 404, body: JSON.stringify({ error: "Person not found" }) };
+        return { statusCode: 200, body: JSON.stringify({ person: { ...person, id: person._id } }) };
+      }
+
       default:
         return { statusCode: 400, body: JSON.stringify({ error: "Invalid action" }) };
     }
   } catch (err) {
     console.error("Astra DB error:", err);
+    if (isDbUnavailableError(err)) return dbUnavailableResponse();
     return { statusCode: 500, body: JSON.stringify({ error: err?.message || String(err) }) };
   }
 }
