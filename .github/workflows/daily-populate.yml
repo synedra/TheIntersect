@@ -1,0 +1,179 @@
+# Daily database populate: refreshes every Astra DB collection once a day.
+#
+# What runs (in order):
+#   1. Movies + TV incremental sync from the TMDB changes feed (checkpointed)
+#   2. New-release crawl for movies and TV over a recent date window
+#      (skips documents that already exist, so this stays cheap)
+#   3. People (TMDB), Books + Authors (Hardcover; skipped without a token)
+#   4. Optional board game refresh via BOARDGAME_UPDATE_COMMAND
+#   5. Autocomplete prefix-bucket rebuild (hash lookups for the API)
+#   6. Browser autocomplete index export, committed back to the repo
+#
+# Required secrets (stored in the "Intersect" GitHub environment):
+#   ASTRA_DB_API_ENDPOINT, ASTRA_DB_APPLICATION_TOKEN, OPENAI_API_KEY,
+#   TMDB_API_KEY (v3), TMDB_READ_TOKEN (v4)
+# Optional secrets:
+#   ASTRA_DB_KEYSPACE, ASTRA_BOARDGAME_KEYSPACE, HARDCOVER_API_TOKEN,
+#   BOARDGAME_UPDATE_COMMAND
+
+name: Daily Database Populate
+
+on:
+  schedule:
+    - cron: "15 6 * * *"
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "How many past days of releases to (re)crawl"
+        required: false
+        default: "14"
+      lookahead_days:
+        description: "How many future days of releases to crawl"
+        required: false
+        default: "30"
+
+concurrency:
+  group: daily-populate
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  populate:
+    runs-on: ubuntu-latest
+    environment: Intersect
+    timeout-minutes: 350
+    env:
+      ASTRA_DB_API_ENDPOINT: ${{ secrets.ASTRA_DB_API_ENDPOINT }}
+      ASTRA_DB_APPLICATION_TOKEN: ${{ secrets.ASTRA_DB_APPLICATION_TOKEN }}
+      ASTRA_DB_KEYSPACE: ${{ secrets.ASTRA_DB_KEYSPACE }}
+      ASTRA_BOARDGAME_KEYSPACE: ${{ secrets.ASTRA_BOARDGAME_KEYSPACE }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+      TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+      HARDCOVER_API_TOKEN: ${{ secrets.HARDCOVER_API_TOKEN }}
+      BOARDGAME_UPDATE_COMMAND: ${{ secrets.BOARDGAME_UPDATE_COMMAND }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compute release crawl window
+        id: window
+        run: |
+          LOOKBACK="${{ github.event.inputs.lookback_days || '14' }}"
+          LOOKAHEAD="${{ github.event.inputs.lookahead_days || '30' }}"
+          echo "start=$(date -u -d "+${LOOKAHEAD} days" +%F)" >> "$GITHUB_OUTPUT"
+          echo "end=$(date -u -d "-${LOOKBACK} days" +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Movies + TV incremental sync (TMDB changes feed)
+        id: incremental
+        continue-on-error: true
+        timeout-minutes: 180
+        run: python3 bin/update_astra_movies.py
+
+      - name: New movie releases (recent window)
+        id: movies
+        continue-on-error: true
+        timeout-minutes: 45
+        run: >
+          python3 bin/populate_astra_by_date.py
+          --start "${{ steps.window.outputs.start }}"
+          --end "${{ steps.window.outputs.end }}"
+          --no-resume
+
+      - name: New TV releases (recent window)
+        id: tv
+        continue-on-error: true
+        timeout-minutes: 45
+        run: >
+          python3 bin/populate_astra_tv_by_date.py
+          --start "${{ steps.window.outputs.start }}"
+          --end "${{ steps.window.outputs.end }}"
+          --no-resume
+
+      - name: People (TMDB)
+        id: people
+        continue-on-error: true
+        timeout-minutes: 90
+        run: python3 bin/populate_astra_people.py
+
+      - name: Books (Hardcover)
+        id: books
+        if: env.HARDCOVER_API_TOKEN != ''
+        continue-on-error: true
+        timeout-minutes: 120
+        run: python3 bin/populate_astra_books.py
+
+      - name: Authors (Hardcover)
+        id: authors
+        if: env.HARDCOVER_API_TOKEN != ''
+        continue-on-error: true
+        timeout-minutes: 60
+        run: python3 bin/populate_astra_authors.py
+
+      - name: Board games (optional external command)
+        id: boardgames
+        if: env.BOARDGAME_UPDATE_COMMAND != ''
+        continue-on-error: true
+        timeout-minutes: 60
+        run: eval "$BOARDGAME_UPDATE_COMMAND"
+
+      - name: Rebuild autocomplete prefix buckets
+        id: buckets
+        continue-on-error: true
+        timeout-minutes: 90
+        run: python3 bin/build_autocomplete_prefix_buckets.py
+
+      - name: Export browser autocomplete index
+        id: index
+        continue-on-error: true
+        timeout-minutes: 45
+        run: python3 bin/export_autocomplete_index.py
+
+      - name: Commit refreshed autocomplete index
+        if: steps.index.outcome == 'success'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/autocomplete-index.json
+          if git diff --cached --quiet; then
+            echo "Autocomplete index unchanged."
+          else
+            git commit -m "chore: daily autocomplete index refresh"
+            git push
+          fi
+
+      - name: Report results
+        if: always()
+        run: |
+          echo "## Daily populate results" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Step | Outcome |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Movies+TV incremental | ${{ steps.incremental.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| New movie releases | ${{ steps.movies.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| New TV releases | ${{ steps.tv.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| People | ${{ steps.people.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Books | ${{ steps.books.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Authors | ${{ steps.authors.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Board games | ${{ steps.boardgames.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Prefix buckets | ${{ steps.buckets.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Browser index | ${{ steps.index.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          # Fail the run if any core populate step failed.
+          for outcome in "${{ steps.incremental.outcome }}" "${{ steps.movies.outcome }}" "${{ steps.tv.outcome }}" "${{ steps.people.outcome }}" "${{ steps.buckets.outcome }}" "${{ steps.index.outcome }}"; do
+            if [ "$outcome" = "failure" ]; then
+              echo "A core populate step failed." >&2
+              exit 1
+            fi
+          done
