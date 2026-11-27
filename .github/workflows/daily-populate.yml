@@ -45,10 +45,10 @@ jobs:
     environment: Intersect
     timeout-minutes: 350
     env:
-      ASTRA_DB_API_ENDPOINT: ${{ secrets.ASTRA_DB_API_ENDPOINT }}
+      ASTRA_DB_API_ENDPOINT: ${{ vars.ASTRA_DB_API_ENDPOINT || secrets.ASTRA_DB_API_ENDPOINT }}
       ASTRA_DB_APPLICATION_TOKEN: ${{ secrets.ASTRA_DB_APPLICATION_TOKEN }}
-      ASTRA_DB_KEYSPACE: ${{ secrets.ASTRA_DB_KEYSPACE }}
-      ASTRA_BOARDGAME_KEYSPACE: ${{ secrets.ASTRA_BOARDGAME_KEYSPACE }}
+      ASTRA_DB_KEYSPACE: ${{ vars.ASTRA_DB_KEYSPACE || secrets.ASTRA_DB_KEYSPACE }}
+      ASTRA_BOARDGAME_KEYSPACE: ${{ vars.ASTRA_BOARDGAME_KEYSPACE || secrets.ASTRA_BOARDGAME_KEYSPACE }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
       TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
@@ -68,6 +68,26 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+
+      - name: Check credentials
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          bad = False
+          for name in ("ASTRA_DB_API_ENDPOINT", "ASTRA_DB_APPLICATION_TOKEN", "OPENAI_API_KEY", "TMDB_READ_TOKEN"):
+              v = os.environ.get(name, "")
+              issues = []
+              if not v: issues.append("empty")
+              if v != v.strip(): issues.append("leading/trailing whitespace")
+              if v[:1] in "\"'" or v[-1:] in "\"'": issues.append("wrapped in quotes")
+              print(f"{name}: length {len(v)}" + (f" PROBLEM: {', '.join(issues)}" if issues else " ok"))
+              bad = bad or bool(issues)
+          ep = os.environ.get("ASTRA_DB_API_ENDPOINT", "")
+          if ep and not (ep.startswith("https://") and ep.endswith(".apps.astra.datastax.com")):
+              print("ASTRA_DB_API_ENDPOINT PROBLEM: expected https://<id>-<region>.apps.astra.datastax.com")
+              bad = True
+          sys.exit(1 if bad else 0)
+          PY
 
       - name: Compute release crawl window
         id: window
