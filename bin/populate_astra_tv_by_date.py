@@ -59,7 +59,7 @@ def init_astra_collections():
         else:
             raise
     try:
-        database.create_collection("crawler_metadata_tv_2026")
+        tracking_database(database).create_collection("crawler_metadata_tv_2026")
         print(f"✅ Created new collection: crawler_metadata_tv_2026")
     except Exception as e:
         if "already exists" in str(e).lower():
@@ -251,9 +251,18 @@ def prepare_tv_document(tv_details, embedding):
     }
     return document
 
+def tracking_database(default_database):
+    """Progress tracking lives in the separate intersect DB when configured."""
+    endpoint = os.getenv("ASTRA_INTERSECT_ENDPOINT")
+    token = os.getenv("ASTRA_INTERSECT_APPLICATION_TOKEN")
+    if endpoint and token:
+        return DataAPIClient(token).get_database(endpoint)
+    return default_database
+
+
 def update_progress(database, current_date):
     try:
-        metadata_col = database.get_collection("crawler_metadata_tv_2026")
+        metadata_col = tracking_database(database).get_collection("crawler_metadata_tv_2026")
         metadata_col.find_one_and_update(
             {"_id": "tmdb_progress_date"},
             {"$set": {"last_date": current_date, "updated_at": datetime.utcnow().isoformat()}},
@@ -264,7 +273,7 @@ def update_progress(database, current_date):
 
 def get_last_processed_date(database):
     try:
-        metadata_col = database.get_collection("crawler_metadata_tv_2026")
+        metadata_col = tracking_database(database).get_collection("crawler_metadata_tv_2026")
         result = metadata_col.find_one({"_id": "tmdb_progress_date"})
         if result and result.get('last_date'):
             return result['last_date']

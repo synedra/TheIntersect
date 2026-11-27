@@ -113,17 +113,17 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
-      min-width: 220px;
-      max-width: 280px;
-      flex: 0 0 250px;
+      min-width: 0;
+      max-width: none;
+      flex: 0 0 auto;
       align-items: flex-start;
       text-align: left;
     }
 
     .searchCluster {
-      flex: 0 0 340px;
+      flex: 1 1 360px;
       min-width: 260px;
-      width: 340px;
+      max-width: 520px;
       position: relative;
     }
 
@@ -186,6 +186,7 @@
       gap: 0;
       flex-wrap: nowrap;
       align-self: center;
+      margin: 0 auto;
       border: 1px solid rgba(255, 255, 255, 0.18);
       border-radius: 12px;
       overflow: hidden;
@@ -196,9 +197,38 @@
     .headerActions {
       display: flex;
       align-items: center;
+      justify-content: flex-end;
+      flex: 0 1 520px;
+      min-width: 0;
       gap: 10px;
+      padding: 0 0 0 16px;
       flex-wrap: nowrap;
       align-self: center;
+    }
+
+    .siteAttribution {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin: 24px 0 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .siteAttribution a {
+      display: flex;
+      align-items: center;
+    }
+
+    .siteAttribution img {
+      width: 70px;
+      height: auto;
+      display: block;
+      object-fit: contain;
+      border-radius: 0;
+      box-shadow: none;
+      aspect-ratio: auto;
     }
 
     .headerAttribution {
@@ -228,6 +258,157 @@
       grid-template-columns: 1fr;
       gap: 8px;
       margin-bottom: 10px;
+    }
+
+    .summaryRow {
+      display: flex;
+      align-items: stretch;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .summaryRow .searchSummary {
+      flex: 1 1 auto;
+      min-width: 0;
+      margin-bottom: 0;
+    }
+
+    .vibe-btn {
+      flex: 0 0 auto;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 0 12px;
+      height: 32px;
+      border-radius: 10px;
+      border: 1px solid var(--border-soft);
+      background: var(--surface-1);
+      color: var(--text-main);
+      cursor: pointer;
+    }
+
+    .vibe-btn:hover,
+    .vibe-btn:focus-visible,
+    .vibe-btn[aria-expanded='true'] {
+      border-color: var(--accent);
+      background: rgba(10, 132, 255, 0.16);
+      outline: none;
+    }
+
+    .vibePopover {
+      position: absolute;
+      top: calc(100% + 8px);
+      left: 0;
+      right: 0;
+      z-index: 40;
+      padding: 14px 16px;
+      border: 1px solid var(--border-soft);
+      border-radius: 14px;
+      background: var(--bg-1);
+      box-shadow: var(--shadow-strong);
+    }
+
+    .vibePopover[hidden] { display: none; }
+
+    .vibeTitle { margin: 0; font-size: 15px; font-weight: 650; }
+    .vibeSub { margin: 2px 0 10px; font-size: 12.5px; color: var(--text-muted); }
+
+    .vibeGroup { margin-bottom: 10px; }
+
+    .vibeGroup h3 {
+      margin: 0 0 6px;
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .vibeChips { display: flex; flex-wrap: wrap; gap: 6px; }
+
+    .vibeChip {
+      font: inherit;
+      font-size: 12.5px;
+      line-height: 1.2;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border-soft);
+      background: var(--surface-1);
+      color: var(--text-main);
+      cursor: pointer;
+    }
+
+    .vibeChip.prompt { font-style: italic; }
+
+    .vibeChip:hover,
+    .vibeChip:focus-visible {
+      border-color: var(--accent);
+      outline: none;
+    }
+
+    .vibeChip[aria-pressed='true'] {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .vibeBuild {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .vibePreview {
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 13px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .vibeGo {
+      flex: 0 0 auto;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 6px 14px;
+      border-radius: 10px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+    }
+
+    .vibeGo:disabled { opacity: 0.45; cursor: default; }
+
+    .clearAllBtn {
+      flex: 0 0 auto;
+      font: inherit;
+      font-size: 13px;
+      padding: 0 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border-soft);
+      background: transparent;
+      color: var(--text-main);
+      cursor: pointer;
+    }
+
+    .clearAllBtn:hover,
+    .clearAllBtn:focus-visible {
+      border-color: var(--accent);
+      color: var(--accent);
+      outline: none;
+    }
+
+    .clearAllBtn[hidden] { display: none; }
+
+    .summaryRow .watchlist-btn {
+      flex: 0 0 auto;
+      justify-content: center;
     }
 
     .searchSummary {
@@ -570,6 +751,38 @@
       white-space: nowrap;
     }
 
+    .theme-toggle-btn {
+      flex: 0 0 auto;
+      width: 36px;
+      height: 36px;
+      padding: 0;
+      border-radius: 50%;
+    }
+
+    .headerBrandColumn {
+      position: relative;
+      margin-right: 24px;
+    }
+
+    .headerBrandColumn .theme-toggle-btn {
+      position: absolute;
+      top: -12px;
+      right: -22px;
+      width: 26px;
+      height: 26px;
+      z-index: 2;
+    }
+
+    .theme-toggle-btn svg {
+      width: 16px;
+      height: 16px;
+    }
+
+    .headerBrandColumn .theme-toggle-btn svg {
+      width: 14px;
+      height: 14px;
+    }
+
     .theme-toggle-btn:hover {
       background: rgba(87, 98, 114, 0.5);
       border-color: rgba(255, 255, 255, 0.24);
@@ -791,6 +1004,15 @@
       white-space: nowrap;
     }
 
+    html .searchBox .settings-btn.filters-active,
+    html .searchBox .settings-btn.filters-active:hover,
+    html[data-theme='light'] .searchBox .settings-btn.filters-active {
+      background: #0a84ff;
+      border-color: #0a84ff;
+      color: #fff;
+      box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.35);
+    }
+
     .searchBox .settings-btn:hover {
       color: var(--text-main);
       background: transparent;
@@ -841,8 +1063,8 @@
       border-right: 1px solid rgba(255, 255, 255, 0.16);
       border-radius: 0;
       min-width: 0;
-      padding-left: 6px;
-      padding-right: 6px;
+      padding-left: 18px;
+      padding-right: 18px;
       box-shadow: none;
       background: transparent;
       color: var(--text-muted);
@@ -853,6 +1075,22 @@
     .headerTypes .button:last-child,
     .headerTypes .button.secondary:last-child {
       border-right: none;
+    }
+
+    .tabBadge {
+      display: inline-block;
+      margin-left: 7px;
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 9px;
+      background: #30d158;
+      color: #04210d;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 18px;
+      text-align: center;
+      vertical-align: middle;
     }
 
     .headerTypes .button {
@@ -1270,12 +1508,6 @@
         flex: 1 1 100%;
       }
 
-      .headerAuth {
-        width: 100%;
-        max-width: 100%;
-        flex: 1 1 100%;
-      }
-
       .headerTypes,
       .headerActions {
         width: 100%;
@@ -1466,6 +1698,22 @@
       border: 1px solid rgba(96, 165, 250, 0.45);
       color: #bfdbfe;
       background: rgba(30, 64, 175, 0.3);
+    }
+
+    .aiChatPerson {
+      appearance: none;
+      -webkit-appearance: none;
+      background: none;
+      border: 0;
+      padding: 0;
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+      text-decoration: underline dotted;
+    }
+
+    .aiChatPerson:hover {
+      text-decoration: underline;
     }
 
     .aiChatSource:hover {
@@ -1854,14 +2102,7 @@
           <div class="headerOneRow">
             <div class="headerBrandColumn">
               <h1 class="headerTitle">The Intersect</h1>
-
-              <div id="auth-container" class="headerAuth">
-                <div class="headerAuthActions">
-                  <button id="btn-login" class="button" style="display: none;">TMDB Login</button>
-                  <button id="btn-logout" class="button secondary" style="display: none;">Log Out</button>
-                  <div id="user-profile" class="headerUserProfile"></div>
-                </div>
-              </div>
+              <button id="theme-toggle-btn" class="theme-toggle-btn" type="button" title="Switch to Dark mode" aria-label="Toggle theme"></button>
             </div>
 
             <div class="headerTypes">
@@ -1872,30 +2113,42 @@
             </div>
 
             <div class="headerActions">
-              <button id="theme-toggle-btn" class="theme-toggle-btn" type="button" title="Switch to Dark mode">Light</button>
-              <button id="watchlist-btn" class="watchlist-btn" type="button" aria-label="My Lists" title="My Lists">⭐</button>
               <div class="searchCluster">
                 <div class="searchBox">
                   <div id="chips" class="chips"></div>
                   <div class="searchInputRow">
                     <input id="searchInput" class="inputInline" placeholder="Loading autocomplete..." autocomplete="off" disabled title="Loading autocomplete data..."
                       style="flex: 1;" />
+                    <button id="vibe-btn" class="vibe-btn" type="button" aria-expanded="false" aria-controls="vibe-popover" title="Build a search from a vibe">✨ Vibe</button>
                     <button id="search-submit-btn" class="search-submit-btn" type="button">Search</button>
                     <button id="settings-btn" class="settings-btn" type="button" title="Filters" aria-label="Filters"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.5 10 19 14 21 14 12.5 22 3"></polygon></svg></button>
                   </div>
                 </div>
                 <div id="suggestions" class="results" style="display:none;"></div>
-              </div>
-              <div class="headerAttribution">
-                <a href="https://tmdb.org" target="_blank" rel="noopener noreferrer" style="display: flex; align-items: center;">
-                  <img id="logo-img" src="/themoviedb.jpg" alt="The Movie Database">
-                </a>
+                <div id="vibe-popover" class="vibePopover" hidden role="dialog" aria-label="Build a vibe search"></div>
               </div>
             </div>
           </div>
         </div>
-        <div id="search-summary" class="searchSummary">Discovering popular movies.</div>
+        <div class="summaryRow">
+          <div id="search-summary" class="searchSummary" aria-live="polite">Discovering popular movies.</div>
+          <button id="clear-all-btn" class="clearAllBtn" type="button" hidden>Clear all</button>
+          <button id="watchlist-btn" class="watchlist-btn" type="button" aria-label="My Lists" title="My Lists">Lists</button>
+          <div id="auth-container" class="headerAuth">
+            <div class="headerAuthActions">
+              <button id="btn-login" class="button" style="display: none;">Login</button>
+              <button id="btn-logout" class="button secondary" style="display: none;">Logout</button>
+              <div id="user-profile" class="headerUserProfile"></div>
+            </div>
+          </div>
+        </div>
         <div id="output">Loading…</div>
+        <footer class="siteAttribution">
+          <span>Data provided by</span>
+          <a id="logo-link" href="https://tmdb.org" target="_blank" rel="noopener noreferrer">
+            <img id="logo-img" src="/themoviedb.jpg" alt="The Movie Database">
+          </a>
+        </footer>
       </main>
     </div>
   </div>
@@ -1988,10 +2241,15 @@
         <button id="watchlistModalClose" class="modalClose" type="button">Close</button>
       </div>
       <div id="watchlistModalBody" style="padding: 24px;">
+        <div id="tmdb-import-bar" style="display:none; align-items:center; gap:12px; margin-bottom:16px;">
+          <button id="tmdb-import-btn" class="tab-button" type="button">⬇ Import from TMDB</button>
+          <span id="tmdb-import-status" class="subtle" style="font-size:13px;"></span>
+        </div>
         <div id="watchlist-tabs" style="display: flex; gap: 8px; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 12px;">
           <button id="tab-movies" class="tab-button active" data-type="movie">Movies</button>
           <button id="tab-tvshows" class="tab-button" data-type="tvshow">TV Shows</button>
           <button id="tab-boardgames" class="tab-button" data-type="boardgame">Board Games</button>
+          <button id="tab-books" class="tab-button" data-type="book">Books</button>
           <button id="tab-rated" class="tab-button" data-type="rated" style="margin-left: auto;">⭐ My Rated Items</button>
         </div>
         <div id="watchlist-content">

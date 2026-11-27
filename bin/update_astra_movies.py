@@ -276,7 +276,14 @@ def update_item(media_type, item_id):
 
 def main():
     today = datetime.date.today()
-    
+
+    # Checkpoints live here; without the collection every run silently
+    # defaults to "yesterday" and missed days are never backfilled.
+    try:
+        db.create_collection(METADATA_COLLECTION)
+    except Exception:
+        pass
+
     for media_type in ["movie", "tv"]:
         print(f"\n=== Checking {media_type.upper()} updates ===")
         last_date = get_last_processed_date(media_type)

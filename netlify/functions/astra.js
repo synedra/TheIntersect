@@ -10,6 +10,17 @@ const EMBEDDING_MODEL = "text-embedding-3-small";
 const client = new DataAPIClient(process.env.ASTRA_DB_APPLICATION_TOKEN);
 const db = client.db(process.env.ASTRA_DB_API_ENDPOINT);
 
+// Genre combinations are persisted in the intersect database the first time they are searched,
+// then served from there for a day (one fast lookup instead of paging through hundreds of rows).
+// Entries are re-computed daily by refresh_genre_cache; the longer TTL only covers a missed refresh.
+const GENRE_STORE_TTL_MS = 48 * 60 * 60 * 1000;
+const GENRE_STORE_WINDOW = 120;
+function getGenreStoreDb() {
+  if (!process.env.ASTRA_INTERSECT_APPLICATION_TOKEN || !process.env.ASTRA_INTERSECT_ENDPOINT) return null;
+  return new DataAPIClient(process.env.ASTRA_INTERSECT_APPLICATION_TOKEN).db(process.env.ASTRA_INTERSECT_ENDPOINT);
+}
+const isMissingCollection = (e) => /does not exist/i.test(String(e?.message || e));
+
 // In-memory cache for discover results
 let discoverCache = {};
 // In-memory cache for genre searches
@@ -376,14 +387,41 @@ export async function handler(event) {
                             languages.length === 0 && 
                             providers.length === 0;
 
+        const forceRefresh = qs.refresh === 'true';
+        let genreStoreKey = null;
+        if (isBareGenre && !isBookSearch) {
+          genreStoreKey = `${[...genreList].sort().join('|')}::${[...contentTypes].sort().join('|')}`;
+        }
+
         let genreCacheKey = null;
         if (isBareGenre) {
           genreCacheKey = `genre:${genreList.sort().join('|')}:${contentTypes.sort().join('|')}:${paymentTypes.sort().join('|')}:${page}:${pageSize}`;
             const now = Date.now();
-            if (genreCache[genreCacheKey] && (now - genreCache[genreCacheKey].timestamp < 3600000)) { // 1 hour TTL
+            if (!forceRefresh && genreCache[genreCacheKey] && (now - genreCache[genreCacheKey].timestamp < 3600000)) { // 1 hour TTL
                 console.log(`[Cache] Serving genre search from cache: ${genreCacheKey}`);
             return { statusCode: 200, body: JSON.stringify(genreCache[genreCacheKey].data) };
             }
+        }
+
+        if (genreStoreKey && !forceRefresh) {
+          try {
+            const storeDb = getGenreStoreDb();
+            let stored = null;
+            try {
+              stored = storeDb ? await storeDb.collection('genre_search_cache').findOne({ _id: genreStoreKey }) : null;
+            } catch (e) {
+              if (!isMissingCollection(e)) throw e;
+            }
+            const fresh = stored && (Date.now() - new Date(stored.updated_at).getTime() < GENRE_STORE_TTL_MS);
+            if (fresh && (stored.results.length >= offset + pageSize || stored.complete)) {
+              console.log(`[GenreStore] hit ${genreStoreKey}`);
+              const response = buildPagedResponse(stored.results, stored.total_results);
+              genreCache[genreCacheKey] = { timestamp: Date.now(), data: response };
+              return { statusCode: 200, body: JSON.stringify(response) };
+            }
+          } catch (e) {
+            console.warn('[GenreStore] read failed:', e?.message || e);
+          }
         }
 
         // PRIORITY #1: Exact Movie/Show/Boardgame ID Match (from Autocomplete)
@@ -453,6 +491,8 @@ export async function handler(event) {
         const isDirectPersonSearch = !isBoardGameSearch && personList.length > 0 && (!query || query.length < 2);
 
         const filterConditions = [];
+        let availabilityCondition = null;
+        let providerFloorCondition = null;
         const getTextVariants = (value) => {
           const base = String(value || '').trim();
           if (!base) return [];
@@ -542,9 +582,10 @@ export async function handler(event) {
             if (languages.length > 0) filterConditions.push({ original_language: { $in: languages } });
 
             if (providers.length > 0) {
+                providerFloorCondition = { popularity: { $gte: providerPopularityFloor } };
                 // Provider-filtered browsing should favor stronger titles.
                 // Can be overridden per request with provider_min_popularity.
-                filterConditions.push({ popularity: { $gte: providerPopularityFloor } });
+                filterConditions.push(providerFloorCondition);
 
                  const providerClauses = providers.map(provider => {
                      let variants = [provider];
@@ -573,14 +614,23 @@ export async function handler(event) {
                    if (paymentTypes.includes('stream')) paymentClauses.push({ "watch_providers.US.stream": { $exists: true } });
                    if (paymentTypes.includes('rent')) paymentClauses.push({ "watch_providers.US.rent": { $exists: true } });
                    if (paymentTypes.includes('buy')) paymentClauses.push({ "watch_providers.US.buy": { $exists: true } });
-                   if (paymentClauses.length > 0) filterConditions.push({ $or: paymentClauses });
+                   if (paymentClauses.length > 0) {
+                   availabilityCondition = { $or: paymentClauses };
+                   filterConditions.push(availabilityCondition);
+                 }
                  }
             }
         }
 
         const finalFilter = filterConditions.length > 0 ? { $and: filterConditions } : {};
+        // A typed title must find the title even when it has no streaming/rental data (e.g. in theaters),
+        // so title lookups skip the availability clause but keep every other filter.
+        const titleConditions = filterConditions.filter(c => c !== availabilityCondition);
+        const titleFilter = titleConditions.length > 0 ? { $and: titleConditions } : {};
         
         let searchResults;
+        let genreStoreRows = null;
+        let genreStoreComplete = false;
 
         // PRIORITY #1.5: Cast/Person Search (direct filter, never vector search)
         // Fetch every match, then sort by popularity and paginate so the page is accurate.
@@ -623,7 +673,7 @@ export async function handler(event) {
                      }
                      
                      const searchQuery = query.toLowerCase();
-                     const exacts = await coll.find({ ...finalFilter, [field]: searchQuery }, { limit: 20 }).toArray();
+                     const exacts = await coll.find({ ...titleFilter, [field]: searchQuery }, { limit: 20 }).toArray();
                      exacts.forEach(e => { e.content_type = c.type; exactMatches.push(e); });
                  } catch(e){
                      console.error(`Error in exact match for ${c.name}:`, e);
@@ -671,14 +721,42 @@ export async function handler(event) {
                        return { statusCode: 200, body: JSON.stringify(buildPagedResponse(exactMatches, exactMatches.length)) };
              }
 
+             // Title matches (the same lexical lookup autocomplete uses) run alongside the slower
+             // embedding + vector search and are ranked ahead of it.
+             const titleMatchesPromise = (async () => {
+               try {
+                 const mediaTypes = new Set(collections.filter(c => c.type === 'movie' || c.type === 'tv').map(c => c.type));
+                 if (qs.vibe === 'true' || mediaTypes.size === 0) return [];
+                 const ac = await handler({ queryStringParameters: { action: 'autocomplete', query, scope: 'media', limit: '10' } });
+                 const hits = (JSON.parse(ac.body).results || []).filter(h => mediaTypes.has(h.type));
+                 const rows = await Promise.all(collections.filter(c => mediaTypes.has(c.type)).map(async (c) => {
+                   const ids = hits.filter(h => h.type === c.type).map(h => String(h.id));
+                   if (ids.length === 0) return [];
+                   const idFilter = Object.keys(titleFilter).length > 0 ? { $and: [titleFilter, { _id: { $in: ids } }] } : { _id: { $in: ids } };
+                   const docs = await getCollection(c).find(idFilter, { projection: { $vector: 0 } }).toArray();
+                   docs.forEach(d => { d.content_type = c.type; });
+                   return docs;
+                 }));
+                 const byKey = new Map(rows.flat().map(d => [`${d.content_type}:${d._id}`, d]));
+                 return hits.map(h => byKey.get(`${h.type}:${h.id}`)).filter(Boolean);
+               } catch (e) {
+                 console.warn('[Search] title match lookup failed:', e?.message || e);
+                 return [];
+               }
+             })();
+
              const queryEmbedding = await generateEmbedding(query);
              const vectorResults = await queryCollections(db, collections, finalFilter, { sort: { $vector: queryEmbedding }, limit: vectorLimit, includeSimilarity: true }, limit);
              console.log("Did a vector search with embedding for query:", query);
+             const titleMatches = await titleMatchesPromise;
 
              const merged = [...vectorResults.map(r => ({...r, sortScore: r.$similarity || 0}))];
              const unique = [];
              const seen = new Set();
              merged.sort((a,b) => b.sortScore - a.sortScore);
+             for (const r of titleMatches) {
+               if (!seen.has(r._id)) { seen.add(r._id); unique.push(r); }
+             }
              for(const r of merged) {
                if(!seen.has(r._id)) { seen.add(r._id); unique.push(r); }
              }
@@ -716,7 +794,38 @@ export async function handler(event) {
                }
              }
 
-             searchResults = await queryCollections(db, collections, bookSortFilter, searchOptions, limit);
+             // The total is independent of the page query, so run both at once.
+             const totalPromise = hasProviderFilters ? null : countCollections(collections, effectiveFilter, 10000);
+             // Sorting a genre match server-side takes ~2s and skipping the sort returns arbitrary titles.
+             // A popularity floor is a cheap range filter that still reaches the real top; rank in memory.
+             searchResults = null;
+             if (isBareGenre && !isBookSearch) {
+               // Astra range queries are erratic (the same shape takes 150ms or 12s), so every floor is
+               // tried at once and the most selective one that returns enough rows wins; slow tiers time out.
+               const FLOORS = [100, 50, 30, 15, 8];
+               const TIER_TIMEOUT_MS = 3000;
+               const perCollection = await Promise.all(collections.map(async (c) => {
+                 const tiers = FLOORS.map((floor) => Promise.race([
+                   queryCollections(db, [c], { $and: [effectiveFilter, { popularity: { $gte: floor } }] }, { limit: Math.max(limit * 2, 100) }, limit),
+                   new Promise((resolve) => setTimeout(() => resolve(null), TIER_TIMEOUT_MS))
+                 ]));
+                 for (const tier of tiers) {
+                   const rows = await tier;
+                   if (rows && rows.length >= limit) return rows;
+                 }
+                 return null;
+               }));
+               if (perCollection.every(Boolean)) searchResults = perCollection.flat();
+             }
+             const usedFullQuery = !searchResults;
+             if (!searchResults) searchResults = await queryCollections(db, collections, bookSortFilter, searchOptions, limit);
+
+             // The default popularity floor hides most of a niche provider's catalogue; relax it when it leaves few rows.
+             if (hasProviderFilters && providerFloorCondition && !qs.provider_min_popularity && searchResults.length < 60) {
+               const relaxedFilter = { $and: filterConditions.map(c => c === providerFloorCondition ? { popularity: { $gte: 1 } } : c) };
+               const relaxed = await queryCollections(db, collections, relaxedFilter, searchOptions, limit);
+               if (relaxed.length > searchResults.length) searchResults = relaxed;
+             }
 
              if (isBookSearch && searchResults.length === 0 && searchOptions.sort && Object.keys(effectiveFilter).length > 0) {
                const { sort, ...unsortedOptions } = searchOptions;
@@ -735,14 +844,19 @@ export async function handler(event) {
              }
              
                // Keep enough rows for requested page; paging applied below
-               searchResults = searchResults.slice(0, limit);
+               if (genreStoreKey) {
+                 genreStoreRows = searchResults.slice(0, GENRE_STORE_WINDOW);
+                 genreStoreComplete = usedFullQuery && searchResults.length < limit;
+               }
+               // Provider searches rank a whole candidate window in memory, so keep all of it for paging.
+               if (!hasProviderFilters) searchResults = searchResults.slice(0, limit);
 
                  if (hasProviderFilters) {
                    // Provider filters are expensive to count exactly and can time out.
                    // Use current window size for stable UX; full cardinality should be indexed later.
                    totalResults = searchResults.length;
                  } else {
-                   totalResults = await countCollections(collections, effectiveFilter, 10000);
+                   totalResults = await totalPromise;
                  }
         }
 
@@ -857,6 +971,35 @@ export async function handler(event) {
                  data: resultsResponse
              };
              console.log(`[Cache] Updated genre cache for key: ${genreCacheKey}`);
+        }
+
+        if (genreStoreKey && genreStoreRows && genreStoreRows.length > 0) {
+          try {
+            const storeDb = getGenreStoreDb();
+            if (storeDb) {
+              const record = {
+                _id: genreStoreKey,
+                genres: genreList,
+                content_types: contentTypes,
+                results: genreStoreRows,
+                complete: genreStoreComplete,
+                total_results: totalResults,
+                updated_at: new Date().toISOString()
+              };
+              const save = () => storeDb.collection('genre_search_cache').findOneAndReplace({ _id: genreStoreKey }, record, { upsert: true });
+              try {
+                await save();
+              } catch (e) {
+                if (!isMissingCollection(e)) throw e;
+                // The stored rows are never filtered on; leaving them unindexed avoids Astra's 5000 indexed-property cap.
+                await storeDb.createCollection('genre_search_cache', { indexing: { deny: ['results'] } });
+                await save();
+              }
+              console.log(`[GenreStore] saved ${genreStoreKey}`);
+            }
+          } catch (e) {
+            console.warn('[GenreStore] write failed:', e?.message || e);
+          }
         }
 
         return { statusCode: 200, body: JSON.stringify(resultsResponse) };
@@ -1802,7 +1945,18 @@ export async function handler(event) {
           person = matches[0] || null;
         }
         if (!person) return { statusCode: 404, body: JSON.stringify({ error: "Person not found" }) };
-        return { statusCode: 200, body: JSON.stringify({ person: { ...person, id: person._id } }) };
+        let books = [];
+        if ((person.roles || []).includes('author')) {
+          try {
+            const docs = await getCollection({ name: 'books2026', type: 'book' })
+              .find({ authors: person.name }, { projection: { title: 1, release_year: 1, rating: 1, ratings_count: 1 }, sort: { ratings_count: -1 }, limit: 60 })
+              .toArray();
+            books = docs.map(b => ({ id: b._id, title: b.title, year: b.release_year, rating: b.rating, ratings_count: b.ratings_count }));
+          } catch (e) {
+            console.error('[person_details] book lookup failed:', e.message);
+          }
+        }
+        return { statusCode: 200, body: JSON.stringify({ person: { ...person, id: person._id, books } }) };
       }
 
       default:

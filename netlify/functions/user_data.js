@@ -39,11 +39,12 @@ export async function handler(event) {
           userData = {
             _id: userId,
             username: username || userId, // Use TMDB username or fallback to user_id
-            ratings: { boardgame: {}, movie: {}, tvshow: {} },
+            ratings: { boardgame: {}, movie: {}, tvshow: {}, book: {} },
             lists: {
               boardgame: { wishlist: [], owned: [], want_to_play: [], favorites: [], played: [] },
               movie: { watchlist: [], favorites: [], watched: [] },
-              tvshow: { watchlist: [], favorites: [], watching: [], watched: [] }
+              tvshow: { watchlist: [], favorites: [], watching: [], watched: [] },
+              book: { want_to_read: [], reading: [], read: [], favorites: [] }
             },
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
@@ -61,7 +62,7 @@ export async function handler(event) {
 
         // Filter by content_type if specified
         const contentType = qs.content_type;
-        if (contentType && ['boardgame', 'movie', 'tvshow'].includes(contentType)) {
+        if (contentType && ['boardgame', 'movie', 'tvshow', 'book'].includes(contentType)) {
           return {
             statusCode: 200,
             body: JSON.stringify({
@@ -84,7 +85,7 @@ export async function handler(event) {
           return { statusCode: 400, body: JSON.stringify({ error: "Missing required fields" }) };
         }
 
-        if (!['boardgame', 'movie', 'tvshow'].includes(content_type)) {
+        if (!['boardgame', 'movie', 'tvshow', 'book'].includes(content_type)) {
           return { statusCode: 400, body: JSON.stringify({ error: "Invalid content_type" }) };
         }
 
@@ -151,7 +152,8 @@ export async function handler(event) {
         const validLists = {
           boardgame: ['wishlist', 'owned', 'want_to_play', 'favorites', 'played'],
           movie: ['watchlist', 'favorites', 'watched'],
-          tvshow: ['watchlist', 'favorites', 'watching', 'watched']
+          tvshow: ['watchlist', 'favorites', 'watching', 'watched'],
+          book: ['want_to_read', 'reading', 'read', 'favorites']
         };
 
         if (!validLists[content_type]?.includes(list_name)) {
@@ -179,6 +181,63 @@ export async function handler(event) {
         );
 
         return { statusCode: 200, body: JSON.stringify({ success: true, metadata: itemMetadata }) };
+      }
+
+      // Bulk import ratings and watchlist items (from TMDB)
+      case "import_tmdb": {
+        const { user_id, ratings = [], watchlist = [], overwrite = false } = body;
+        if (!user_id) {
+          return { statusCode: 400, body: JSON.stringify({ error: "Missing user_id" }) };
+        }
+
+        const types = ['movie', 'tvshow'];
+        const existing = (await usersCollection.findOne({ _id: user_id })) || {};
+        const now = new Date().toISOString();
+        const $set = { updated_at: now };
+        const $addToSet = {};
+        const counts = { ratings: 0, skipped: 0, watchlist: 0 };
+
+        for (const r of ratings) {
+          if (!types.includes(r.type) || !r.id || typeof r.rating !== 'number') continue;
+          if (!overwrite && existing.ratings?.[r.type]?.[r.id]) {
+            counts.skipped++;
+            continue;
+          }
+          $set[`ratings.${r.type}.${r.id}`] = {
+            rating: r.rating,
+            content_type: r.type,
+            rated_at: now,
+            title: r.title || '',
+            poster: r.poster || null,
+            source: 'tmdb'
+          };
+          counts.ratings++;
+        }
+
+        const added = { movie: [], tvshow: [] };
+        for (const w of watchlist) {
+          if (!types.includes(w.type) || !w.id) continue;
+          if (existing.lists?.[w.type]?.watchlist?.includes(w.id)) continue;
+          added[w.type].push(w.id);
+          if (!existing.item_metadata?.[w.type]?.[w.id]) {
+            $set[`item_metadata.${w.type}.${w.id}`] = {
+              title: w.title || '',
+              thumbnail: w.poster || '',
+              description: '',
+              added_at: now
+            };
+          }
+          counts.watchlist++;
+        }
+        for (const t of types) {
+          if (added[t].length) $addToSet[`lists.${t}.watchlist`] = { $each: added[t] };
+        }
+
+        const update = { $set };
+        if (Object.keys($addToSet).length) update.$addToSet = $addToSet;
+        await usersCollection.updateOne({ _id: user_id }, update, { upsert: true });
+
+        return { statusCode: 200, body: JSON.stringify({ success: true, ...counts }) };
       }
 
       // Remove item from list

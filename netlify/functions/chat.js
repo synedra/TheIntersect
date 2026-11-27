@@ -112,15 +112,24 @@ function inferTypePreference(question) {
     /\bepisode\b/
   ].reduce((acc, re) => acc + (has(re) ? 1 : 0), 0);
 
-  const total = boardgameScore + movieScore + tvScore;
+  const bookScore = [
+    /\bbooks?\b/,
+    /\bnovels?\b/,
+    /\bauthors?\b/,
+    /\bread(?:ing)?\b/,
+    /\bhardcover\b/
+  ].reduce((acc, re) => acc + (has(re) ? 1 : 0), 0);
+
+  const total = boardgameScore + movieScore + tvScore + bookScore;
   if (total === 0) {
-    return { movie: 0, tv: 0, boardgame: 0 };
+    return { movie: 0, tv: 0, boardgame: 0, book: 0 };
   }
 
   return {
     movie: movieScore / total,
     tv: tvScore / total,
-    boardgame: boardgameScore / total
+    boardgame: boardgameScore / total,
+    book: bookScore / total
   };
 }
 
@@ -163,6 +172,19 @@ function asSource(type, doc, intent = null) {
     };
   }
 
+  if (type === "book") {
+    const authors = normalizeListValues(doc.authors).slice(0, 3).join(", ");
+    const genres = normalizeListValues(doc.genres).slice(0, 5).join(", ");
+    const summary = [
+      authors ? `Author: ${authors}` : "",
+      doc.release_year ? `Year: ${doc.release_year}` : "",
+      doc.series?.length ? `Series: ${normalizeListValues(doc.series).slice(0, 2).join(", ")}` : "",
+      genres ? `Genres: ${genres}` : "",
+      truncate(doc.description || "", 380)
+    ].filter(Boolean).join(" | ");
+    return { type, id, title, summary, people: normalizeListValues(doc.authors).slice(0, 3), score: Number(doc.$similarity || 0), intentMatch: 0 };
+  }
+
   const castDetails = Array.isArray(doc.cast_details) ? doc.cast_details : [];
   const prioritizedCast = (() => {
     if (!intent?.character) return castDetails;
@@ -184,11 +206,13 @@ function asSource(type, doc, intent = null) {
     .filter(Boolean)
     .join("; ");
 
+  const starring = castDetails.map((c) => normalizeText(c?.name || "")).filter(Boolean).slice(0, 3);
+
   const summary = [
     doc.release_date ? `Release: ${doc.release_date}` : "",
     doc.first_air_date ? `First Air: ${doc.first_air_date}` : "",
     doc.vote_average != null ? `Rating: ${doc.vote_average}` : "",
-    castSnippet ? `Cast: ${truncate(castSnippet, 220)}` : "",
+    intent?.character && castSnippet ? `Cast: ${truncate(castSnippet, 220)}` : (starring.length ? `Starring: ${starring.join(", ")}` : ""),
     truncate(doc.overview || doc.description || doc.plot || "", 380)
   ].filter(Boolean).join(" | ");
 
@@ -213,6 +237,7 @@ function asSource(type, doc, intent = null) {
     id,
     title,
     summary,
+    people: starring,
     score: Number(doc.$similarity || 0),
     intentMatch
   };
@@ -282,6 +307,21 @@ function buildSemanticProfile(type, doc) {
     ].filter(Boolean).join(" | ");
   }
 
+  if (type === "book") {
+    const authors = normalizeListValues(doc.authors).join(", ");
+    const series = normalizeListValues(doc.series).join(", ");
+    return [
+      `Type: book`,
+      title ? `Title: ${title}` : "",
+      authors ? `Authors: ${authors}` : "",
+      doc.release_year ? `Year: ${doc.release_year}` : "",
+      series ? `Series: ${series}` : "",
+      genres ? `Genres: ${genres}` : "",
+      keywords ? `Keywords: ${keywords}` : "",
+      overview ? `Description: ${overview}` : ""
+    ].filter(Boolean).join(" | ");
+  }
+
   return [
     `Type: ${type === "tv" ? "tv" : "movie"}`,
     title ? `Title: ${title}` : "",
@@ -317,19 +357,21 @@ async function rerankSourcesBySemanticVector(candidates, queryEmbedding, constra
   const grouped = {
     movie: [],
     tv: [],
-    boardgame: []
+    boardgame: [],
+    book: []
   };
 
   for (const c of candidates) {
-    const type = c.type === "tv" || c.type === "boardgame" ? c.type : "movie";
+    const type = ["tv", "boardgame", "book"].includes(c.type) ? c.type : "movie";
     grouped[type].push(c);
   }
 
-  const perType = Math.max(20, Math.floor(RERANK_TOP_K / 3));
+  const perType = Math.max(20, Math.floor(RERANK_TOP_K / 4));
   const seeded = [
     ...grouped.movie.sort((a, b) => Number(b.initialScore || 0) - Number(a.initialScore || 0)).slice(0, perType),
     ...grouped.tv.sort((a, b) => Number(b.initialScore || 0) - Number(a.initialScore || 0)).slice(0, perType),
-    ...grouped.boardgame.sort((a, b) => Number(b.initialScore || 0) - Number(a.initialScore || 0)).slice(0, perType)
+    ...grouped.boardgame.sort((a, b) => Number(b.initialScore || 0) - Number(a.initialScore || 0)).slice(0, perType),
+    ...grouped.book.sort((a, b) => Number(b.initialScore || 0) - Number(a.initialScore || 0)).slice(0, perType)
   ];
 
   const seenSeed = new Set(seeded.map((s) => sourceKey(s)));
@@ -454,11 +496,11 @@ async function getEmbedding(input) {
   return data?.data?.[0]?.embedding || null;
 }
 
-async function vectorFind(collection, vector, limit) {
+async function vectorFind(collection, vectorOrText, limit) {
   return collection.find(
     {},
     {
-      sort: { $vector: vector },
+      sort: typeof vectorOrText === "string" ? { $vectorize: vectorOrText } : { $vector: vectorOrText },
       includeSimilarity: true,
       limit,
       projection: { $vector: 0 }
@@ -497,7 +539,8 @@ async function searchAllDatasets(question, queryEmbedding, constraintEmbeddings 
   const datasets = [
     { type: "movie", collection: db.collection("movies2026") },
     { type: "tv", collection: db.collection("tvshows2026") },
-    { type: "boardgame", collection: boardgameDb.collection("bgg_board_games") }
+    { type: "boardgame", collection: boardgameDb.collection("bgg_board_games") },
+    { type: "book", collection: db.collection("books2026") }
   ];
 
   const variantTexts = buildVectorQueryVariants(question);
@@ -507,14 +550,17 @@ async function searchAllDatasets(question, queryEmbedding, constraintEmbeddings 
     const emb = await getEmbedding(variantTexts[i]);
     if (Array.isArray(emb) && emb.length) variantEmbeddings.push(emb);
   }
+  // Board games are embedded server-side (ada-002 vectorize), so they must be queried by text.
+  const vectorizeTexts = variantTexts.slice(0, 2);
 
   const datasetResults = await Promise.all(
     datasets.map(async ({ type, collection }) => {
       const perVariantLimit = Math.max(12, perDatasetLimit);
       const merged = [];
-      for (const emb of variantEmbeddings) {
+      const queries = type === "boardgame" ? vectorizeTexts : variantEmbeddings;
+      for (const q of queries) {
         // eslint-disable-next-line no-await-in-loop
-        const rows = await vectorFind(collection, emb, perVariantLimit);
+        const rows = await vectorFind(collection, q, perVariantLimit);
         merged.push(...rows);
       }
       return merged.map((doc) => ({ type, doc }));
@@ -550,7 +596,7 @@ async function extractEntities(question, history) {
       role: "system",
       content: [
         "Extract entities from the user's latest question, using the conversation to resolve follow-ups and pronouns.",
-        'Return JSON only: {"titles":[{"title":"exact movie or TV title","character":"character name or empty"}],"people":["full person names explicitly mentioned"]}.',
+        'Return JSON only: {"titles":[{"title":"exact movie, TV, or book title","character":"character name or empty"}],"people":["full names of actors, directors, or authors explicitly mentioned"]}.',
         "Only include titles and people the question or conversation clearly refers to. Use empty arrays when none."
       ].join(" ")
     },
@@ -599,6 +645,7 @@ async function searchStructured(question, history) {
 
   const movies = db.collection("movies2026");
   const tv = db.collection("tvshows2026");
+  const books = db.collection("books2026");
   const sources = [];
   const facts = [];
   const peopleToFind = new Set(people);
@@ -606,11 +653,17 @@ async function searchStructured(question, history) {
   for (const { title, character } of titles) {
     const lower = normalizeText(title).toLowerCase();
     // eslint-disable-next-line no-await-in-loop
-    const [movieHits, tvHits] = await Promise.all([
+    const bookLookup = (t) => books.find({ title_lower: t }, { limit: 3, sort: { ratings_count: -1 }, projection: { $vector: 0 } }).toArray().catch(() => []);
+    const [movieHits, tvHits, bookHits] = await Promise.all([
       movies.find({ title_lower: lower }, { limit: 3, projection: { $vector: 0 } }).toArray(),
-      tv.find({ name_lower: lower }, { limit: 3, projection: { $vector: 0 } }).toArray()
+      tv.find({ name_lower: lower }, { limit: 3, projection: { $vector: 0 } }).toArray(),
+      bookLookup(lower)
     ]);
-    const hits = [...movieHits.map((doc) => ({ type: "movie", doc })), ...tvHits.map((doc) => ({ type: "tv", doc }))];
+    const hits = [
+      ...movieHits.map((doc) => ({ type: "movie", doc })),
+      ...tvHits.map((doc) => ({ type: "tv", doc })),
+      ...bookHits.map((doc) => ({ type: "book", doc }))
+    ];
     for (const { type, doc } of hits) {
       sources.push({ ...asSource(type, doc, { character: normalizeText(character), franchise: "" }), type });
       if (character) {
@@ -625,14 +678,20 @@ async function searchStructured(question, history) {
 
   for (const person of peopleToFind) {
     // eslint-disable-next-line no-await-in-loop
-    const [movieHits, tvHits] = await Promise.all([findByPerson(movies, person, 30), findByPerson(tv, person, 15)]);
+    const [movieHits, tvHits, bookHits] = await Promise.all([
+      findByPerson(movies, person, 30),
+      findByPerson(tv, person, 15),
+      books.find({ authors: person }, { limit: 15, sort: { ratings_count: -1 }, projection: { $vector: 0 } }).toArray().catch(() => [])
+    ]);
     const credits = [
       ...movieHits.map((doc) => ({ type: "movie", doc })),
-      ...tvHits.map((doc) => ({ type: "tv", doc }))
+      ...tvHits.map((doc) => ({ type: "tv", doc })),
+      ...bookHits.map((doc) => ({ type: "book", doc }))
     ];
     if (credits.length) {
       const list = credits.map(({ type, doc }) => {
-        const year = String(doc.release_date || doc.first_air_date || "").slice(0, 4);
+        const year = String(doc.release_date || doc.first_air_date || doc.release_year || "").slice(0, 4);
+        if (type === "book") return `${doc.title}${year ? ` (${year})` : ""} by ${normalizeListValues(doc.authors).join(", ")} [book]`;
         const role = (doc.cast_details || []).find((c) => c?.name === person)?.character;
         return `${doc.title || doc.name}${year ? ` (${year})` : ""}${role ? ` as ${role}` : ""} [${type}]`;
       });
@@ -665,11 +724,11 @@ function sanitizeHistory(history) {
 async function generateAnswer({ question, contextText, history }) {
   const systemPrompt = [
     "You are The Intersect assistant.",
-    "Use only the provided context from the app datasets: movies, TV shows, and board games.",
+    "Use only the provided context from the app datasets: movies, TV shows, books, and board games.",
     "If the answer is not in the context, say you don't know based on current data.",
     "Be concise and directly answer the user question.",
-    "Write titles exactly as they appear in the context. Start with a one-sentence answer, then list other items as bullets, one per line, formatted \"- Title (year) as Role\". Never put multiple items on one line.",
-    "If useful, mention whether info came from movie, TV, or board game records.",
+    "Write titles exactly as they appear in the context. Start with a one-sentence answer, then list other items as bullets, one per line, formatted \"- Title (year) [movie|TV|book|board game]\", optionally followed by \" - starring Name, Name\" (movies/TV, using the Starring names in the context) or \" - by Author\" (books). Each bullet is a whole work, never a cast credit: do not write character roles (\"as Role\") unless the user explicitly asks who played whom. Use the four-digit year only. Never put multiple items on one line.",
+    "If useful, mention whether info came from movie, TV, book, or board game records.",
     "When the context includes multiple dataset types for the same franchise, include a cross-dataset answer instead of focusing on one type only."
   ].join(" ");
 
@@ -772,6 +831,7 @@ export async function handler(event) {
           type: s.type,
           id: s.id,
           title: s.title,
+          people: s.people || [],
           score: s.score
         }))
       })

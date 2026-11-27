@@ -397,6 +397,51 @@ export async function handler(event) {
         return { statusCode: result.response.status, body: JSON.stringify(result.data) };
     }
 
+    // 10. Export account ratings and watchlists (movies + TV) for import
+    if (action === 'get_account_items') {
+        const sessionId = qs.session_id;
+        const accountId = qs.account_id;
+        if (!sessionId || !accountId) {
+            return { statusCode: 400, body: JSON.stringify({ error: "Missing required parameters" }) };
+        }
+
+        const fetchAll = async (kind, media) => {
+            const items = [];
+            let totalPages = 1;
+            for (let page = 1; page <= totalPages && page <= 100; page++) {
+                const path = appendApiKeyIfNeeded(`/account/${accountId}/${kind}/${media}?session_id=${encodeURIComponent(sessionId)}&page=${page}`, auth);
+                const result = await callTmdb(`get_${kind}_${media}`, path, auth);
+                if (!result.response.ok) {
+                    throw new Error(`TMDB ${kind}/${media} failed (${result.response.status})`);
+                }
+                totalPages = result.data.total_pages || 1;
+                items.push(...(result.data.results || []));
+            }
+            return items;
+        };
+
+        const shape = (type) => (m) => ({
+            id: String(m.id),
+            type,
+            title: m.title || m.name || '',
+            poster: m.poster_path ? `https://image.tmdb.org/t/p/w185${m.poster_path}` : null,
+            rating: m.rating
+        });
+
+        const [ratedMovies, ratedTv, watchMovies, watchTv] = await Promise.all([
+            fetchAll('rated', 'movies'), fetchAll('rated', 'tv'),
+            fetchAll('watchlist', 'movies'), fetchAll('watchlist', 'tv')
+        ]);
+
+        return {
+            statusCode: 200,
+            body: JSON.stringify({
+                ratings: [...ratedMovies.map(shape('movie')), ...ratedTv.map(shape('tvshow'))],
+                watchlist: [...watchMovies.map(shape('movie')), ...watchTv.map(shape('tvshow'))]
+            })
+        };
+    }
+
     return { statusCode: 400, body: JSON.stringify({ error: "Invalid action" }) };
 
   } catch (error) {

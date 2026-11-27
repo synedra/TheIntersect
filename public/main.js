@@ -265,7 +265,7 @@ const updateUI = async () => {
   const btnLogout = document.getElementById("btn-logout");
   const userProfile = document.getElementById("user-profile");
 
-  if (btnLogin) btnLogin.textContent = "Log In";
+  if (btnLogin) btnLogin.textContent = "Login";
 
   if (sessionId) {
     // Fetch account details
@@ -289,7 +289,8 @@ const updateUI = async () => {
         if (btnLogout) {
           const displayName = user.username || user.name || localStorage.getItem("tmdb_username") || "User";
           btnLogout.style.display = "inline-flex";
-          btnLogout.textContent = `Log out ${displayName}`;
+          btnLogout.textContent = "Logout";
+          btnLogout.title = `Logged in as ${displayName}`;
         }
         if (userProfile) {
           userProfile.style.display = "none";
@@ -301,7 +302,7 @@ const updateUI = async () => {
   } else {
     if (btnLogin) {
       btnLogin.style.display = "inline-flex";
-      btnLogin.textContent = "Log In";
+      btnLogin.textContent = "Login";
     }
     if (btnLogout) btnLogout.style.display = "none";
     if (userProfile) userProfile.style.display = "none";
@@ -484,6 +485,9 @@ function getEffectiveTheme(themeMode) {
   return themePreferenceQuery.matches ? 'dark' : 'light';
 }
 
+const THEME_ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg>';
+const THEME_ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"></path></svg>';
+
 function updateThemeToggleButton() {
   const button = document.getElementById('theme-toggle-btn');
   if (!button) return;
@@ -499,7 +503,7 @@ function updateThemeToggleButton() {
     dark: 'Switch to Light mode'
   };
 
-  button.textContent = labels[mode] || labels.light;
+  button.innerHTML = mode === 'dark' ? THEME_ICON_MOON : THEME_ICON_SUN;
   button.title = titles[mode] || titles.light;
 }
 
@@ -597,12 +601,262 @@ function switchToSection(sectionKey) {
   }
 }
 
+const DISCOVERY_CONTENT = {
+  movies: {
+    title: 'Find something to watch',
+    groups: [
+      { label: 'Describe it', kind: 'prompt', wide: true, items: [
+        'a cozy mystery with a twist ending',
+        'feel-good comedy for a rainy night',
+        'mind-bending sci-fi like Inception',
+        'slow-burn thriller set in winter'
+      ] },
+      { label: 'Mood', kind: 'query', items: ['Cozy', 'Feel-good', 'Mind-bending', 'Dark & gritty', 'Heartwarming', 'Edge-of-your-seat'] },
+      { label: 'Genre', kind: 'genre', items: ['Action', 'Comedy', 'Drama', 'Horror', 'Science Fiction', 'Romance', 'Thriller', 'Animation', 'Documentary'] }
+    ]
+  },
+  tvshows: {
+    title: 'Find your next binge',
+    groups: [
+      { label: 'Describe it', kind: 'prompt', wide: true, items: [
+        'a crime drama with a brilliant detective',
+        'comfort sitcom with lovable characters',
+        'epic fantasy with political intrigue',
+        'limited series I can finish in a weekend'
+      ] },
+      { label: 'Mood', kind: 'query', items: ['Cozy', 'Binge-worthy', 'Twisty', 'Dark & gritty', 'Light & funny'] },
+      { label: 'Genre', kind: 'genre', items: ['Drama', 'Comedy', 'Crime', 'Animation', 'Documentary', 'Mystery', 'Sci-Fi & Fantasy', 'Action & Adventure'] }
+    ]
+  },
+  boardgames: {
+    title: 'Find your next game night',
+    groups: [
+      { label: 'Describe it', kind: 'prompt', wide: true, items: [
+        'a cooperative game for family night',
+        'quick filler game for two players',
+        'deep strategy game with engine building',
+        'party game that gets everyone laughing'
+      ] },
+      { label: 'How you play', kind: 'query', items: ['Cooperative', 'Two players', 'Party game', 'Solo play', 'Quick to learn'] },
+      { label: 'Genre', kind: 'genre', items: ['Fantasy', 'Science Fiction', 'Economic', 'Card Game', 'Adventure', 'Horror'] }
+    ]
+  },
+  books: {
+    title: 'Find your next read',
+    groups: [
+      { label: 'Describe it', kind: 'prompt', wide: true, items: [
+        'a cozy mystery in a small village',
+        'sweeping space opera with great characters',
+        'a book that will make me cry in a good way',
+        'fast-paced thriller I can\u2019t put down'
+      ] },
+      { label: 'Mood', kind: 'query', items: ['Cozy', 'Page-turner', 'Heartwarming', 'Dark & atmospheric', 'Thought-provoking'] },
+      { label: 'Genre', kind: 'genre', items: ['Fantasy', 'Mystery', 'Science Fiction', 'Romance', 'Thriller', 'Horror'] }
+    ]
+  }
+};
+
+const vibeSelection = new Set();
+
+// Short chip labels embed poorly (and "Edge-of-your-seat" resembles titles), so each is
+// searched as a descriptive phrase.
+const VIBE_PHRASES = {
+  'Cozy': 'cozy, comforting and warm',
+  'Feel-good': 'uplifting feel-good story that leaves you smiling',
+  'Mind-bending': 'mind-bending story with twists that challenge reality',
+  'Dark & gritty': 'dark, gritty and intense',
+  'Heartwarming': 'heartwarming and touching',
+  'Edge-of-your-seat': 'gripping, nail-biting and suspenseful, full of tension',
+  'Binge-worthy': 'addictive, binge-worthy story that makes you want one more episode',
+  'Twisty': 'twisty plot with surprising reveals',
+  'Light & funny': 'light, funny and easygoing',
+  'Page-turner': 'fast-paced gripping page-turner you cannot put down',
+  'Dark & atmospheric': 'dark, moody and atmospheric',
+  'Thought-provoking': 'thought-provoking and deeply reflective',
+  'Cooperative': 'cooperative game where players work together',
+  'Two players': 'game for two players',
+  'Party game': 'lively party game for a group',
+  'Solo play': 'game that plays well solo',
+  'Quick to learn': 'simple, quick to learn game'
+};
+
+function getVibeQuery() {
+  return Array.from(vibeSelection).map(t => VIBE_PHRASES[t] || t).join(', ');
+}
+
+function closeVibePopover() {
+  const pop = document.getElementById('vibe-popover');
+  const btn = document.getElementById('vibe-btn');
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function renderVibePopover() {
+  const pop = document.getElementById('vibe-popover');
+  const config = DISCOVERY_CONTENT[getActiveSectionKey()];
+  if (!pop || !config) return;
+
+  const groups = config.groups.map(group => `
+    <div class="vibeGroup">
+      <h3>${escapeHtml(group.kind === 'prompt' ? 'Try one' : group.label)}</h3>
+      <div class="vibeChips">
+        ${group.items.map(item => group.kind === 'prompt'
+          ? `<button type="button" class="vibeChip prompt" data-prompt="${escapeHtml(item)}">\u201C${escapeHtml(item)}\u201D</button>`
+          : `<button type="button" class="vibeChip" data-term="${escapeHtml(item)}" aria-pressed="${vibeSelection.has(item)}">${escapeHtml(item)}</button>`).join('')}
+      </div>
+    </div>`).join('');
+
+  pop.innerHTML = `
+    <h2 class="vibeTitle">${escapeHtml(config.title)}</h2>
+    <p class="vibeSub">Tap an example, or pick a few words to build your own.</p>
+    ${groups}
+    <div class="vibeBuild">
+      <span class="vibePreview" id="vibe-preview"></span>
+      <button type="button" class="vibeGo" id="vibe-go">Search</button>
+    </div>`;
+  updateVibePreview();
+}
+
+function updateVibePreview() {
+  const preview = document.getElementById('vibe-preview');
+  const go = document.getElementById('vibe-go');
+  const query = getVibeQuery();
+  if (preview) preview.textContent = query || 'Pick words above to build a search';
+  if (go) go.disabled = !query;
+}
+
+let vibeQueryText = '';
+
+function runVibeQuery(query) {
+  vibeQueryText = query;
+  const input = document.getElementById('searchInput');
+  if (input) input.value = query;
+  closeVibePopover();
+  runFreeformSearch();
+}
+
+function clearAllSearch() {
+  selectedFilters = [];
+  selectedProviders = new Set();
+  currentQuery = '';
+  const input = document.getElementById('searchInput');
+  if (input) input.value = '';
+  const suggestionsDiv = document.getElementById('suggestions');
+  if (suggestionsDiv) suggestionsDiv.style.display = 'none';
+  renderChips();
+  updateContentButtons();
+  loadPage(1);
+}
+
+// Cross-database match bubbles: once the grid is shown, the same search runs quietly against the other
+// tabs' databases and each tab gets a count badge.
+const TAB_MATCH_TARGETS = [
+  { id: 'btn-content-movies', mode: 'movies', scope: 'movies', type: 'movie' },
+  { id: 'btn-content-tvshows', mode: 'tvshows', scope: 'tvshows', type: 'tv' },
+  { id: 'btn-content-boardgames', mode: 'boardgames', scope: 'boardgames', type: 'boardgame' },
+  { id: 'btn-content-books', mode: 'books', scope: 'books', type: 'book' }
+];
+const TAB_MATCH_CAP = 99;
+let tabMatchSeq = 0;
+let tabMatchSignature = null;
+
+function getActiveContentMode() {
+  if (searchMode.boardgames) return 'boardgames';
+  if (searchMode.books) return 'books';
+  return searchMode.tvshows ? 'tvshows' : 'movies';
+}
+
+function setTabBadge(btn, count, noun) {
+  let badge = btn.querySelector('.tabBadge');
+  if (!count) {
+    if (badge) badge.remove();
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement('span');
+    badge.className = 'tabBadge';
+    btn.appendChild(badge);
+  }
+  badge.textContent = count > TAB_MATCH_CAP ? `${TAB_MATCH_CAP}+` : String(count);
+  badge.title = `${badge.textContent} ${noun}${count === 1 ? '' : 's'} in this tab`;
+}
+
+async function countTabMatches(target, plan) {
+  if (plan.persons.length > 0) {
+    // Board games don't take person filters in their own tab, so a count here would not match what the tab shows.
+    if (target.type === 'boardgame') return 0;
+    const paymentTypes = [];
+    if (searchMode.stream) paymentTypes.push('stream');
+    if (searchMode.rentBuy) paymentTypes.push('rent', 'buy');
+    if (paymentTypes.length === 0) paymentTypes.push('stream');
+    const data = await astraApi('search', {
+      content_types: target.mode,
+      person: plan.persons.join(','),
+      payment_types: paymentTypes.join(','),
+      page: '1',
+      page_size: '1'
+    });
+    return Number(data?.total_results ?? (data?.results || []).length) || 0;
+  }
+  const data = await astraApi('autocomplete', { query: plan.query, scope: target.scope, limit: '10' });
+  return (data?.results || []).filter(r => (r.type === 'tvshow' ? 'tv' : r.type) === target.type).length;
+}
+
+async function refreshTabMatches() {
+  const query = String(currentQuery || '').trim();
+  const persons = selectedFilters.filter(f => f.type === 'person').map(f => f.name);
+  const otherFilters = selectedFilters.some(f => f.type !== 'person');
+  const active = getActiveContentMode();
+  const signature = JSON.stringify([active, query, persons, otherFilters, searchMode.stream, searchMode.rentBuy]);
+  if (signature === tabMatchSignature) return;
+  tabMatchSignature = signature;
+  const seq = ++tabMatchSeq;
+
+  const clearAll = () => TAB_MATCH_TARGETS.forEach(t => { const b = document.getElementById(t.id); if (b) setTabBadge(b, 0); });
+  // Genre/keyword filters mean different things per database, so counts would not be comparable.
+  if (otherFilters || (!query && persons.length === 0) || (query && query.length < 2)) {
+    clearAll();
+    return;
+  }
+
+  const plan = { query, persons };
+  if (persons.length === 0) {
+    // A typed query that is exactly a person's name behaves like picking that person.
+    try {
+      const ac = await astraApi('autocomplete', { query, scope: 'movies', limit: '10' });
+      const person = (ac?.results || []).find(r => r.type === 'person' && String(r.name).toLowerCase() === query.toLowerCase());
+      if (person) plan.persons = [person.name];
+    } catch (_) { /* fall back to title matches */ }
+    if (seq !== tabMatchSeq) return;
+  }
+
+  const noun = plan.persons.length > 0 ? 'result' : 'title match';
+  await Promise.all(TAB_MATCH_TARGETS.map(async (t) => {
+    const btn = document.getElementById(t.id);
+    if (!btn) return;
+    if (t.mode === active) { setTabBadge(btn, 0); return; }
+    let count = 0;
+    try {
+      count = await countTabMatches(t, plan);
+    } catch (_) { /* badge is best-effort */ }
+    if (seq === tabMatchSeq) setTabBadge(btn, count, noun);
+  }));
+}
+
 function updateSearchSummary() {
   const summaryEl = document.getElementById('search-summary');
   if (!summaryEl) return;
 
-  const parts = [`Showing ${getActiveContentLabel()}`];
   const activeQuery = String(currentQuery || '').trim();
+  const languageText = (document.getElementById('language-button-text')?.textContent || '').trim();
+  const hasLanguage = languageText && !/select languages/i.test(languageText);
+  const hasProviders = !searchMode.boardgames && !searchMode.books && selectedProviders.size > 0;
+  const hasActive = !!activeQuery || selectedFilters.length > 0 || hasProviders || hasLanguage;
+
+  const clearBtn = document.getElementById('clear-all-btn');
+  if (clearBtn) clearBtn.hidden = !hasActive;
+
+  const parts = [hasActive ? `Showing ${getActiveContentLabel()}` : `Popular ${getActiveContentLabel()}`];
 
   if (activeQuery) {
     parts.push(`Search: "${activeQuery}"`);
@@ -612,24 +866,65 @@ function updateSearchSummary() {
     const filterPreview = selectedFilters.slice(0, 3).map(f => f.name).join(', ');
     const remainder = selectedFilters.length > 3 ? ` +${selectedFilters.length - 3} more` : '';
     parts.push(`Filters: ${filterPreview}${remainder}`);
-  } else {
-    parts.push('No filters');
   }
 
-  if (!searchMode.boardgames && !searchMode.books && selectedProviders.size > 0) {
+  if (hasProviders) {
     const providers = Array.from(selectedProviders);
     const providerPreview = providers.slice(0, 2).join(', ');
     const providerRemainder = providers.length > 2 ? ` +${providers.length - 2}` : '';
     parts.push(`Providers: ${providerPreview}${providerRemainder}`);
   }
 
-  const languageText = (document.getElementById('language-button-text')?.textContent || '').trim();
-  if (languageText && !/select languages/i.test(languageText)) {
+  if (hasLanguage) {
     parts.push(`Languages: ${languageText}`);
   }
 
   summaryEl.textContent = parts.join(' • ');
 }
+
+document.getElementById('clear-all-btn')?.addEventListener('click', clearAllSearch);
+document.getElementById('clear')?.addEventListener('click', clearAllSearch);
+document.getElementById('vibe-btn')?.addEventListener('click', () => {
+  const pop = document.getElementById('vibe-popover');
+  const btn = document.getElementById('vibe-btn');
+  if (!pop) return;
+  if (!pop.hidden) {
+    closeVibePopover();
+    return;
+  }
+  vibeSelection.clear();
+  renderVibePopover();
+  pop.hidden = false;
+  btn.setAttribute('aria-expanded', 'true');
+});
+
+document.getElementById('vibe-popover')?.addEventListener('click', (e) => {
+  const prompt = e.target.closest('[data-prompt]');
+  if (prompt) {
+    runVibeQuery(prompt.dataset.prompt);
+    return;
+  }
+  const term = e.target.closest('[data-term]');
+  if (term) {
+    const value = term.dataset.term;
+    if (vibeSelection.has(value)) vibeSelection.delete(value);
+    else vibeSelection.add(value);
+    term.setAttribute('aria-pressed', String(vibeSelection.has(value)));
+    updateVibePreview();
+    return;
+  }
+  if (e.target.closest('#vibe-go')) {
+    const query = getVibeQuery();
+    if (query) runVibeQuery(query);
+  }
+});
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('#vibe-popover') && !e.target.closest('#vibe-btn')) closeVibePopover();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeVibePopover();
+});
 
 // Load settings from localStorage
 function loadSettings() {
@@ -681,9 +976,34 @@ function getProviderLogo(name) {
   return config ? config.logo : null;
 }
 
-function getProviderUrl(name) {
+// Title-search URL templates ({q} = encoded title). Lands on the service's search results.
+const PROVIDER_SEARCH_URLS = {
+  "Netflix": "https://www.netflix.com/search?q={q}",
+  "Amazon Prime Video": "https://www.amazon.com/s?k={q}&i=instant-video",
+  "Amazon Video": "https://www.amazon.com/s?k={q}&i=instant-video",
+  "Disney+": "https://www.disneyplus.com/search?q={q}",
+  "Hulu": "https://www.hulu.com/search?q={q}",
+  "HBO Max": "https://play.max.com/search?q={q}",
+  "Max": "https://play.max.com/search?q={q}",
+  "Apple TV+": "https://tv.apple.com/search?term={q}",
+  "Apple TV": "https://tv.apple.com/search?term={q}",
+  "Paramount+": "https://www.paramountplus.com/search/?q={q}",
+  "Peacock": "https://www.peacocktv.com/search?q={q}",
+  "Crunchyroll": "https://www.crunchyroll.com/search?q={q}",
+  "YouTube": "https://www.youtube.com/results?search_query={q}",
+  "Tubi": "https://tubitv.com/search/{q}",
+  "Pluto TV": "https://pluto.tv/search/details?query={q}",
+  "Google Play Movies": "https://play.google.com/store/search?q={q}&c=movies",
+  "Vudu": "https://www.vudu.com/content/movies/search?searchString={q}",
+  "Fandango at Home": "https://www.vudu.com/content/movies/search?searchString={q}"
+};
+
+function getProviderUrl(name, title) {
+  const key = Object.keys(PROVIDER_SEARCH_URLS).find(k => name === k || name.includes(k));
+  if (title && key) return PROVIDER_SEARCH_URLS[key].replace("{q}", encodeURIComponent(title));
   const config = PROVIDER_CONFIG.find(p => p.name === name || name.includes(p.name));
-  return config ? config.url : `https://www.google.com/search?q=${encodeURIComponent(name + " watch")}`;
+  if (config) return config.url;
+  return `https://www.google.com/search?q=${encodeURIComponent((title ? title + " " : "") + name + " watch")}`;
 }
 
 
@@ -900,6 +1220,9 @@ function renderAutocompleteSuggestions(matches, suggestionsDiv) {
       const type = item.dataset.type;
 
       if (type === 'boardgame' || type === 'movie' || type === 'tv' || type === 'book') {
+        // Movies and TV share one dropdown, so a pick from the other kind moves to its tab first.
+        if (type === 'tv' && searchMode.movies) switchToSection('tvshows');
+        else if (type === 'movie' && searchMode.tvshows) switchToSection('movies');
         if (type === 'boardgame') addFilter('boardgame_id', id, name);
         else addFilter('movie_id', id, name);
       } else if (type === 'person') {
@@ -922,9 +1245,7 @@ async function fetchAutocompleteSuggestions(query, signal) {
 
   const scope = searchMode.books
     ? 'books'
-    : (searchMode.boardgames
-      ? 'boardgames'
-      : (searchMode.tvshows ? 'tvshows' : 'movies'));
+    : (searchMode.boardgames ? 'boardgames' : 'media');
   const cacheKey = `${scope}:${normalized}`;
   if (autocompleteCache.has(cacheKey)) return autocompleteCache.get(cacheKey);
 
@@ -965,11 +1286,10 @@ async function showAutocomplete(query) {
   }
 
   const normalized = String(query || '').trim().toLowerCase();
+  // Movies and TV share one dropdown; picking a title of the other kind switches tabs.
   const scope = searchMode.books
     ? 'books'
-    : (searchMode.boardgames
-      ? 'boardgames'
-      : (searchMode.tvshows ? 'tvshows' : 'movies'));
+    : (searchMode.boardgames ? 'boardgames' : 'media');
 
   // Instant local-first results: in-browser index + previously fetched rows.
   const indexMatches = searchAutocompleteIndex(normalized, scope, 10);
@@ -1119,6 +1439,18 @@ function addFilter(type, id, name) {
   const normalizedName = String(name ?? '').replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!normalizedId || !normalizedName) return;
 
+  if (type === 'person') {
+    // A person chip applies to both Movies and TV, so the other tab opens with the same search.
+    const other = searchMode.movies ? 'movies' : (searchMode.tvshows ? 'tvshows' : null);
+    const otherKey = other === 'movies' ? 'tvshows' : 'movies';
+    if (other) {
+      const st = sectionSearchState[otherKey] || { filters: [], query: '', providers: [] };
+      if (!st.filters.some(f => f.type === 'person' && String(f.id) === normalizedId)) {
+        sectionSearchState[otherKey] = { ...st, filters: [...st.filters, { type, id: normalizedId, name: normalizedName }] };
+      }
+    }
+  }
+
   if (!selectedFilters.some(f => f.type === type && String(f.id) === normalizedId)) {
     selectedFilters.push({ type, id: normalizedId, name: normalizedName });
     renderChips();
@@ -1220,7 +1552,10 @@ function setSidebarVisibility(visible) {
 
 if (settingsBtn && sidebar) {
   settingsBtn.addEventListener("click", () => {
-    setSidebarVisibility(true);
+    const isOpen = isMobileViewport()
+      ? sidebar.classList.contains("open")
+      : !appLayout?.classList.contains("sidebar-collapsed");
+    setSidebarVisibility(!isOpen);
   });
 }
 
@@ -1262,14 +1597,16 @@ function updateContentButtons() {
     // 1. Sync Logo
     const logoImg = document.getElementById("logo-img");
     if (logoImg) {
-        logoImg.style.visibility = searchMode.books ? 'hidden' : '';
-        if (searchMode.boardgames) {
-            logoImg.src = "/BGG.jpg";
-            logoImg.alt = "BoardGameGeek";
-        } else {
-            logoImg.src = "/themoviedb.jpg";
-            logoImg.alt = "The Movie Database";
-        }
+        const logoLink = document.getElementById("logo-link");
+        const brand = searchMode.books
+            ? { src: "/hardcover.png", alt: "Hardcover", href: "https://hardcover.app" }
+            : searchMode.boardgames
+                ? { src: "/BGG.jpg", alt: "BoardGameGeek", href: "https://boardgamegeek.com" }
+                : { src: "/themoviedb.jpg", alt: "The Movie Database", href: "https://tmdb.org" };
+        logoImg.style.visibility = '';
+        logoImg.src = brand.src;
+        logoImg.alt = brand.alt;
+        if (logoLink) logoLink.href = brand.href;
     }
 
     // 2. Sync Button Highlights
@@ -1305,6 +1642,12 @@ function updateContentButtons() {
     }
 
     updateSearchSummary();
+
+    if (settingsBtn) {
+      const activeCount = selectedProviders.size;
+      settingsBtn.classList.toggle('filters-active', activeCount > 0);
+      settingsBtn.title = activeCount > 0 ? `Filters (${activeCount} provider${activeCount > 1 ? 's' : ''} selected)` : 'Filters';
+    }
 
     // 4. Render Providers
     const providersSection = document.getElementById('providers');
@@ -1427,7 +1770,52 @@ function closeWatchlistModal() {
   }
 }
 
+async function importFromTmdb() {
+  const sessionId = localStorage.getItem("tmdb_session_id");
+  const accountId = localStorage.getItem("tmdb_account_id");
+  const userId = localStorage.getItem("user_id");
+  const btn = document.getElementById('tmdb-import-btn');
+  const status = document.getElementById('tmdb-import-status');
+  if (!sessionId || !accountId || !userId) return;
+
+  btn.disabled = true;
+  status.textContent = 'Fetching your TMDB ratings and watchlist...';
+  try {
+    const res = await fetch(`${TMDB_AUTH_API}?action=get_account_items&session_id=${encodeURIComponent(sessionId)}&account_id=${encodeURIComponent(accountId)}`);
+    const items = await res.json();
+    if (!res.ok || items.error) throw new Error(items.error || 'TMDB request failed');
+
+    status.textContent = `Importing ${items.ratings.length} ratings and ${items.watchlist.length} watchlist items...`;
+    const saveRes = await fetch(`${USER_DATA_API}?action=import_tmdb`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: userId, ratings: items.ratings, watchlist: items.watchlist })
+    });
+    const result = await saveRes.json();
+    if (!saveRes.ok || !result.success) throw new Error(result.error || 'Import failed');
+
+    status.textContent = `Imported ${result.ratings} ratings and ${result.watchlist} watchlist items` +
+      (result.skipped ? ` (${result.skipped} already rated here, kept)` : '') + '.';
+    loadWatchlistModal();
+  } catch (e) {
+    console.error('[importFromTmdb]', e);
+    status.textContent = `Import failed: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function loadWatchlistModal() {
+  const importBar = document.getElementById('tmdb-import-bar');
+  if (importBar) {
+    const hasTmdb = !!(localStorage.getItem("tmdb_session_id") && localStorage.getItem("tmdb_account_id"));
+    importBar.style.display = hasTmdb ? 'flex' : 'none';
+    const importBtn = document.getElementById('tmdb-import-btn');
+    if (importBtn && !importBtn.dataset.bound) {
+      importBtn.dataset.bound = '1';
+      importBtn.addEventListener('click', importFromTmdb);
+    }
+  }
   console.log('[loadWatchlistModal] CALLED');
   const userId = localStorage.getItem("user_id");
   console.log('[loadWatchlistModal] userId from localStorage:', userId);
@@ -1465,11 +1853,12 @@ function loadWatchlistModal() {
     const watchlists = {
       'movie': userData.lists?.movie?.watchlist || [],
       'tvshow': userData.lists?.tvshow?.watchlist || [],
-      'boardgame': userData.lists?.boardgame?.wishlist || []
+      'boardgame': userData.lists?.boardgame?.wishlist || [],
+      'book': userData.lists?.book?.want_to_read || []
     };
     
-    const itemMetadata = userData.item_metadata || { movie: {}, tvshow: {}, boardgame: {} };
-    const ratingsData = userData.ratings || { movie: {}, tvshow: {}, boardgame: {} };
+    const itemMetadata = userData.item_metadata || { movie: {}, tvshow: {}, boardgame: {}, book: {} };
+    const ratingsData = userData.ratings || { movie: {}, tvshow: {}, boardgame: {}, book: {} };
     console.log('[loadWatchlistModal] extracted watchlists:', watchlists);
     console.log('[loadWatchlistModal] extracted item_metadata:', itemMetadata);
     console.log('[loadWatchlistModal] extracted ratings:', ratingsData);
@@ -1523,8 +1912,9 @@ function displayWatchlistContent(tabType, watchlists, ratingsData, itemMetadata 
   }
   
   let html = '<div style="padding: 16px;">';
-  let contentTypeLabel = tabType === 'movie' ? 'Movie' : (tabType === 'tvshow' ? 'TV Show' : 'Board Game');
-  const modalContentType = tabType === 'tvshow' ? 'tvshow' : (tabType === 'boardgame' ? 'boardgame' : 'movie');
+  const contentTypeLabel = { movie: 'Movie', tvshow: 'TV Show', boardgame: 'Board Game', book: 'Book' }[tabType] || 'Movie';
+  const modalContentType = ['tvshow', 'boardgame', 'book'].includes(tabType) ? tabType : 'movie';
+  const listHeading = tabType === 'book' ? 'Want to Read' : (tabType === 'boardgame' ? 'Wishlist' : 'Watchlist');
   let items = watchlists[tabType] || [];
   
   // WATCHLIST SECTION
@@ -1532,9 +1922,9 @@ function displayWatchlistContent(tabType, watchlists, ratingsData, itemMetadata 
   console.log('[displayWatchlistContent] items for', tabType, ':', items);
   
   if (items.length === 0) {
-    html += `<p style="padding: 12px; text-align: center; color: #cbd5e1;">No items in your watchlist.</p>`;
+    html += `<p style="padding: 12px; text-align: center; color: #cbd5e1;">No items in your ${listHeading.toLowerCase()}.</p>`;
   } else {
-    html += '<h3 style="margin: 0 0 12px 0; color: #e2e8f0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.5px;">Watchlist</h3>';
+    html += '<h3 style="margin: 0 0 12px 0; color: #e2e8f0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.5px;">' + listHeading + '</h3>';
     items.forEach((itemId, idx) => {
       const metadata = itemMetadata[tabType]?.[itemId] || {};
       const title = metadata.title || 'Unknown';
@@ -1759,6 +2149,7 @@ function escapeHtml(text) {
 let currentMoviesData = [];
 
 function renderGrid(movies) {
+  setTimeout(refreshTabMatches, 0);
   const output = document.getElementById("output");
   if (!output) {
     btnBoardGames.className = 'button';
@@ -2250,6 +2641,7 @@ async function loadPage(page = 1) {
         };
         if (activeQuery.length > 0) {
           params.query = activeQuery;
+          if (activeQuery === vibeQueryText) params.vibe = 'true';
         }
         if (personFilters.length > 0) {
           params.person = personFilters.map(f => f.id).join(',');
@@ -2361,37 +2753,80 @@ async function openPersonModal(personId) {
       p.hardcover_url ? `<a href="${escapeHtml(p.hardcover_url)}" target="_blank" rel="noopener noreferrer">Hardcover</a>` : '',
       p.homepage ? `<a href="${escapeHtml(p.homepage)}" target="_blank" rel="noopener noreferrer">Website</a>` : ''
     ].filter(Boolean).join(' • ');
-    const creditPill = (c, extra) => `<span class="pill personCredit" data-id="${c.id}" data-type="${c.type}" style="cursor:pointer;">${escapeHtml(c.title)}${c.year ? ` (${escapeHtml(c.year)})` : ''}${extra ? ` <span class="subtle">· ${escapeHtml(extra)}</span>` : ''}</span>`;
     const castCredits = (p.cast_credits || []);
     const crewCredits = (p.crew_credits || []);
-    const section = (title, count, shown, html) => html
-      ? `<div class="sectionTitle">${title}${count > shown ? ` <span class="subtle">(top ${shown} of ${count})</span>` : ''}</div><div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">${html}</div>`
-      : '';
+    const hasType = (t) => [...castCredits, ...crewCredits].some(c => c.type === t);
+    const creditTable = (title, count, credits, roleHeader, roleOf) => credits.length ? `
+      <div class="sectionTitle">${title}${count > credits.length ? ` <span class="subtle">(top ${credits.length} of ${count})</span>` : ''}</div>
+      <table style="width:100%; border-collapse: collapse; margin-top:8px; font-size:13px;">
+        <thead>
+          <tr style="border-bottom: 1px solid var(--border-soft); text-align:left;">
+            <th style="padding:6px 4px; font-weight:600; color:var(--text-main);">Title</th>
+            <th style="padding:6px 4px; font-weight:600; color:var(--text-main); width:60px;">Year</th>
+            <th style="padding:6px 4px; font-weight:600; color:var(--text-main);">${roleHeader}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${credits.map(c => `
+            <tr style="border-bottom: 1px solid var(--border-soft);">
+              <td style="padding:6px 4px;"><span class="personCredit" data-id="${c.id}" data-type="${c.type}" style="font-weight:500; color:#0a84ff; cursor:pointer;">${escapeHtml(c.title)}</span>${c.type === 'tv' ? ' <span class="subtle" style="font-size:11px;">TV</span>' : ''}</td>
+              <td style="padding:6px 4px; color:var(--text-muted);">${escapeHtml(c.year || '')}</td>
+              <td style="padding:6px 4px; color:var(--text-muted);">${escapeHtml(roleOf(c) || '')}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>` : '';
+    const books = p.books || [];
+    const booksHtml = books.length ? `
+      <div class="sectionTitle">Books${p.books_count > books.length ? ` <span class="subtle">(top ${books.length} of ${p.books_count})</span>` : ''}</div>
+      <table style="width:100%; border-collapse: collapse; margin-top:8px; font-size:13px;">
+        <thead>
+          <tr style="border-bottom: 1px solid var(--border-soft); text-align:left;">
+            <th style="padding:6px 4px; font-weight:600; color:var(--text-main);">Title</th>
+            <th style="padding:6px 4px; font-weight:600; color:var(--text-main); width:60px;">Year</th>
+            <th style="padding:6px 4px; font-weight:600; color:var(--text-main);">Rating</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${books.map(b => `
+            <tr style="border-bottom: 1px solid var(--border-soft);">
+              <td style="padding:6px 4px;"><span class="personBook" data-id="${escapeHtml(String(b.id))}" style="font-weight:500; color:#0a84ff; cursor:pointer;">${escapeHtml(b.title || '')}</span></td>
+              <td style="padding:6px 4px; color:var(--text-muted);">${escapeHtml(String(b.year || ''))}</td>
+              <td style="padding:6px 4px; color:var(--text-muted);">${b.rating ? `⭐ ${Number(b.rating).toFixed(2)}` : ''}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>` : '';
     modalBody.innerHTML = `
       <div class="poster">${photo}</div>
       <div>
         ${life ? `<div class="subtle" style="margin-bottom:8px;">${escapeHtml(life)}</div>` : ''}
         ${links ? `<div style="margin-bottom:8px; font-size:13px;">${links}</div>` : ''}
         ${p.biography ? `<div class="sectionTitle" style="margin-top:0;">Biography</div><p style="white-space:pre-line; line-height:1.5;">${escapeHtml(p.biography)}</p>` : ''}
-        ${section('Acting', p.cast_credit_count || castCredits.length, castCredits.length, castCredits.map(c => creditPill(c, c.character)).join(''))}
-        ${section('Crew', p.crew_credit_count || crewCredits.length, crewCredits.length, crewCredits.map(c => creditPill(c, c.job)).join(''))}
+        ${booksHtml}
+        ${creditTable('Acting', p.cast_credit_count || castCredits.length, castCredits, 'Character', c => c.character)}
+        ${creditTable('Behind the Camera', p.crew_credit_count || crewCredits.length, crewCredits, 'Job', c => c.job)}
         <div style="margin-top:16px; display:flex; gap:8px; flex-wrap:wrap;">
-          ${(p.roles || []).some(r => r !== 'author') || p.cast_credit_count || p.crew_credit_count ? `<button type="button" class="personSearchBtn pill" style="cursor:pointer;">Search movies/TV with ${escapeHtml(p.name)}</button>` : ''}
-          ${(p.roles || []).includes('author') ? `<button type="button" class="personBooksBtn pill" style="cursor:pointer;">Search books by ${escapeHtml(p.name)}${p.books_count ? ` (${p.books_count})` : ''}</button>` : ''}
+          ${hasType('movie') ? `<button type="button" class="personSectionBtn pill" data-section="movies" style="cursor:pointer;">Movies with ${escapeHtml(p.name)}</button>` : ''}
+          ${hasType('tv') ? `<button type="button" class="personSectionBtn pill" data-section="tvshows" style="cursor:pointer;">TV shows with ${escapeHtml(p.name)}</button>` : ''}
+          ${(p.roles || []).includes('author') ? `<button type="button" class="personSectionBtn pill" data-section="books" style="cursor:pointer;">Books by ${escapeHtml(p.name)}${p.books_count ? ` (${p.books_count})` : ''}</button>` : ''}
         </div>
       </div>
     `;
     modalBody.querySelectorAll('.personCredit').forEach(el => {
       el.addEventListener('click', () => openMovieModal(el.dataset.id, el.dataset.type === 'tv' ? 'tvshow' : 'movie'));
     });
-    modalBody.querySelector('.personBooksBtn')?.addEventListener('click', () => {
-      addAuthorFilter(p.name);
+    modalBody.querySelectorAll('.personBook').forEach(el => {
+      el.addEventListener('click', () => openMovieModal(el.dataset.id, 'book'));
     });
-    modalBody.querySelector('.personSearchBtn')?.addEventListener('click', () => {
-      addFilter('person', p.name, p.name);
-      renderChips();
-      loadPage(1);
-      closeModal();
+    modalBody.querySelectorAll('.personSectionBtn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        closeModal();
+        switchToSection(btn.dataset.section);
+        if (!selectedFilters.some(f => f.type === 'person' && f.name === p.name)) {
+          selectedFilters.push({ type: 'person', id: p.name, name: p.name });
+        }
+        renderChips();
+        loadPage(1);
+      });
     });
   } catch (e) {
     modalTitle.textContent = 'Person not found';
@@ -2884,7 +3319,7 @@ async function openMovieModal(movieId, contentType = 'movie') {
             <tbody>
               ${Object.entries(providerMap).map(([name, types]) => {
                 const logo = getProviderLogo(name);
-                const url = getProviderUrl(name);
+                const url = getProviderUrl(name, movie.title || movie.name);
                 const typeList = Array.from(types).sort().join(', ');
                 return `
                   <tr class="provider-row" data-provider="${escapeHtml(name)}" style="border-bottom: 1px solid var(--border-soft);">
@@ -3166,7 +3601,10 @@ async function openMovieModal(movieId, contentType = 'movie') {
 }
 
 // Load user section with watchlist, rating, etc.
-async function loadUserSection(movieId, isTVShow = false, isBoardGame = false, movie = null) {
+const userContentType = (isTVShow, isBoardGame, isBook) => isBook ? 'book' : (isBoardGame ? 'boardgame' : (isTVShow ? 'tvshow' : 'movie'));
+const userListName = (isBoardGame, isBook) => isBook ? 'want_to_read' : (isBoardGame ? 'wishlist' : 'watchlist');
+
+async function loadUserSection(movieId, isTVShow = false, isBoardGame = false, movie = null, isBook = false) {
   const userRatingSection = document.getElementById("user-rating-section");
   if (!userRatingSection) return;
 
@@ -3177,18 +3615,18 @@ async function loadUserSection(movieId, isTVShow = false, isBoardGame = false, m
   }
 
   try {
-    const contentType = isBoardGame ? 'boardgame' : (isTVShow ? 'tvshow' : 'movie');
+    const contentType = userContentType(isTVShow, isBoardGame, isBook);
     const userData = await getUserData(contentType);
 
     // Check if user has rated this item in our database
     const userRating = userData?.ratings?.[contentType]?.[movieId]?.rating || null;
 
     // Check if item is in user's watchlist in our database
-    const listName = isBoardGame ? 'wishlist' : 'watchlist';
+    const listName = userListName(isBoardGame, isBook);
     const isInWatchlist = userData?.lists?.[contentType]?.[listName]?.includes(String(movieId)) || false;
 
-    const contentLabel = isBoardGame ? "game" : (isTVShow ? "show" : "movie");
-    const listLabel = isBoardGame ? "Wishlist" : "Watchlist";
+    const contentLabel = isBook ? "book" : (isBoardGame ? "game" : (isTVShow ? "show" : "movie"));
+    const listLabel = isBook ? "Want to Read" : (isBoardGame ? "Wishlist" : "Watchlist");
 
     userRatingSection.innerHTML = `
       <div style="padding: 12px; background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); border-radius: 8px; color: white;">
@@ -3221,7 +3659,7 @@ async function loadUserSection(movieId, isTVShow = false, isBoardGame = false, m
     const toggleWatchlistBtn = document.getElementById('toggle-watchlist-btn');
     if (toggleWatchlistBtn) {
       toggleWatchlistBtn.addEventListener('click', async () => {
-        await toggleWatchlist(movieId, isTVShow, !isInWatchlist, isBoardGame);
+        await toggleWatchlist(movieId, isTVShow, !isInWatchlist, isBoardGame, isBook);
       });
     }
 
@@ -3229,14 +3667,14 @@ async function loadUserSection(movieId, isTVShow = false, isBoardGame = false, m
     ratingBtns.forEach(btn => {
       btn.addEventListener('click', async () => {
         const rating = parseFloat(btn.dataset.rating);
-        await rateMedia(movieId, isTVShow, rating, isBoardGame);
+        await rateMedia(movieId, isTVShow, rating, isBoardGame, isBook);
       });
     });
 
     const deleteRatingBtn = document.getElementById('delete-rating-btn');
     if (deleteRatingBtn) {
       deleteRatingBtn.addEventListener('click', async () => {
-        await deleteRating(movieId, isTVShow, isBoardGame);
+        await deleteRating(movieId, isTVShow, isBoardGame, isBook);
       });
     }
 
@@ -3247,13 +3685,13 @@ async function loadUserSection(movieId, isTVShow = false, isBoardGame = false, m
 }
 
 // Toggle watchlist
-async function toggleWatchlist(movieId, isTVShow, addToWatchlist, isBoardGame = false) {
+async function toggleWatchlist(movieId, isTVShow, addToWatchlist, isBoardGame = false, isBook = false) {
   const userId = localStorage.getItem("user_id");
   if (!userId) return;
 
   try {
-    const contentType = isBoardGame ? 'boardgame' : (isTVShow ? 'tvshow' : 'movie');
-    const listName = isBoardGame ? 'wishlist' : 'watchlist'; // Use watchlist for all
+    const contentType = userContentType(isTVShow, isBoardGame, isBook);
+    const listName = userListName(isBoardGame, isBook);
     const action = addToWatchlist ? 'add_to_list' : 'remove_from_list';
     
     // Get title and thumbnail from current modal movie
@@ -3288,7 +3726,7 @@ async function toggleWatchlist(movieId, isTVShow, addToWatchlist, isBoardGame = 
     
     if (result.success) {
       // Reload user section
-      loadUserSection(movieId, isTVShow, isBoardGame);
+      loadUserSection(movieId, isTVShow, isBoardGame, null, isBook);
       showToast(addToWatchlist ? `Added to ${listName}` : `Removed from ${listName}`);
     }
   } catch (error) {
@@ -3298,12 +3736,12 @@ async function toggleWatchlist(movieId, isTVShow, addToWatchlist, isBoardGame = 
 }
 
 // Rate media
-async function rateMedia(movieId, isTVShow, rating, isBoardGame = false) {
+async function rateMedia(movieId, isTVShow, rating, isBoardGame = false, isBook = false) {
   const userId = localStorage.getItem("user_id");
   if (!userId) return;
 
   try {
-    const contentType = isBoardGame ? 'boardgame' : (isTVShow ? 'tvshow' : 'movie');
+    const contentType = userContentType(isTVShow, isBoardGame, isBook);
     
     // Get title and poster from the current modal movie or API
     let title = 'Unknown';
@@ -3337,7 +3775,7 @@ async function rateMedia(movieId, isTVShow, rating, isBoardGame = false) {
 
     const result = await response.json();
     if (result.success) {
-      loadUserSection(movieId, isTVShow, isBoardGame);
+      loadUserSection(movieId, isTVShow, isBoardGame, null, isBook);
       showToast(`Rated ${rating}/10`);
     }
   } catch (error) {
@@ -3347,12 +3785,12 @@ async function rateMedia(movieId, isTVShow, rating, isBoardGame = false) {
 }
 
 // Delete rating
-async function deleteRating(movieId, isTVShow, isBoardGame = false) {
+async function deleteRating(movieId, isTVShow, isBoardGame = false, isBook = false) {
   const userId = localStorage.getItem("user_id");
   if (!userId) return;
 
   try {
-    const contentType = isBoardGame ? 'boardgame' : (isTVShow ? 'tvshow' : 'movie');
+    const contentType = userContentType(isTVShow, isBoardGame, isBook);
 
     const response = await fetch(`${USER_DATA_API}?action=delete_rating`, {
       method: 'POST',
@@ -3366,7 +3804,7 @@ async function deleteRating(movieId, isTVShow, isBoardGame = false) {
 
     const result = await response.json();
     if (result.success) {
-      loadUserSection(movieId, isTVShow, isBoardGame);
+      loadUserSection(movieId, isTVShow, isBoardGame, null, isBook);
       showToast('Rating removed');
     }
   } catch (error) {
@@ -3457,12 +3895,23 @@ function renderBookModal(book, bookId) {
         ${book.hardcover_url ? `<div style="margin-top:8px;"><a href="${escapeHtml(book.hardcover_url)}" target="_blank" rel="noopener noreferrer">View on Hardcover</a></div>` : ''}
       </div>
     </div>
+    <div id="user-rating-section" style="margin-top: 16px;"></div>
     <div style="margin-top:20px; border-top:2px solid #eee; padding-top:16px;">
       <h3 style="margin:0 0 10px;">Similar Books</h3>
       <div id="similar-books-grid" style="display:flex; gap:12px; overflow-x:auto; padding-bottom:8px;"></div>
     </div>
     </div>
   `;
+
+  window.currentModalMovie = {
+    movieId: bookId,
+    isTVShow: false,
+    isBoardGame: false,
+    isBook: true,
+    title: book.title || 'Unknown',
+    poster: book.cover_url || null
+  };
+  loadUserSection(bookId, false, false, null, true);
 
   modalBody.querySelectorAll('.author-pill').forEach(el => el.addEventListener('click', () => addAuthorFilter(el.textContent)));
   decoratePersonInfo(modalBody);
@@ -3640,10 +4089,27 @@ function initGenAIChat() {
       modalType = 'boardgame';
     } else if (sourceType === 'tv' || sourceType === 'tvshow') {
       modalType = 'tvshow';
+    } else if (sourceType === 'book') {
+      modalType = 'book';
     }
 
     closePanel();
     openMovieModal(String(itemId), modalType);
+  };
+
+  const openPerson = async (name) => {
+    try {
+      const data = await astraApi('person_lookup', { names: name.toLowerCase() });
+      const match = data?.people?.[name.toLowerCase()];
+      if (!match) {
+        setStatus(`No profile found for ${name}`);
+        return;
+      }
+      closePanel();
+      openPersonModal(match.id);
+    } catch (e) {
+      setStatus('Could not open person');
+    }
   };
 
   const appendMessage = (role, content, sources = []) => {
@@ -3666,9 +4132,37 @@ function initGenAIChat() {
       : null;
 
     // Titles are pills; the same words used as a role ("as Steve", "Robert Oppenheimer", "Scarecrow in ...") stay text.
+    const peopleNames = role === 'assistant' && Array.isArray(sources)
+      ? [...new Set(sources.flatMap((s) => (Array.isArray(s?.people) ? s.people : [])).filter((n) => n && n.length > 3))]
+        .sort((x, y) => y.length - x.length)
+      : [];
+    const peoplePattern = peopleNames.length ? new RegExp(`(${peopleNames.map(escapeRe).join('|')})`, 'gi') : null;
+    const peopleByLower = new Map(peopleNames.map((n) => [n.toLowerCase(), n]));
+
+    const appendText = (parent, text) => {
+      if (!peoplePattern) {
+        parent.appendChild(document.createTextNode(text));
+        return;
+      }
+      text.split(peoplePattern).forEach((part, i) => {
+        const name = i % 2 === 1 ? peopleByLower.get(part.toLowerCase()) : null;
+        if (!name) {
+          if (part) parent.appendChild(document.createTextNode(part));
+          return;
+        }
+        const link = document.createElement('button');
+        link.type = 'button';
+        link.className = 'aiChatPerson';
+        link.textContent = part;
+        link.title = `About ${name}`;
+        link.addEventListener('click', () => openPerson(name));
+        parent.appendChild(link);
+      });
+    };
+
     const appendInline = (parent, text) => {
       if (!pattern) {
-        parent.appendChild(document.createTextNode(text));
+        appendText(parent, text);
         return;
       }
       const parts = text.split(pattern);
@@ -3678,7 +4172,7 @@ function initGenAIChat() {
         const next = parts[i + 1] || '';
         const isRole = source && (/\bas\s$/i.test(before) || /[A-Z][\w.'-]*\s$/.test(before) || /^\s+in\s/i.test(next));
         if (!source || isRole) {
-          parent.appendChild(document.createTextNode(part));
+          appendText(parent, part);
         } else {
           const badge = document.createElement('button');
           badge.type = 'button';
@@ -3735,7 +4229,7 @@ function initGenAIChat() {
   const resetChat = () => {
     chatHistory = [];
     messagesEl.innerHTML = '';
-    appendMessage('assistant', 'Hi. Ask me about movies, TV shows, and board games from The Intersect data.');
+    appendMessage('assistant', 'Hi. Ask me about movies, TV shows, books, and board games from The Intersect data.');
     setStatus('');
   };
 
