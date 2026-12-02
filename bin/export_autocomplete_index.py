@@ -101,7 +101,7 @@ def main() -> None:
     # matches the server-side person scoring (10 + popularity).
     people_cursor = db.get_collection("people2026").find(
         {},
-        projection={"name": 1, "popularity": 1},
+        projection={"name": 1, "popularity": 1, "cast_credit_count": 1, "crew_credit_count": 1},
     )
     best_people = {}
     scanned = 0
@@ -111,14 +111,17 @@ def main() -> None:
         if not name:
             continue
         pop = float(doc.get("popularity") or 0)
+        credits = int(doc.get("cast_credit_count") or 0) + int(doc.get("crew_credit_count") or 0)
+        # Popularity alone is a snapshot; log-scaled credit count rewards long careers.
+        score = 10 + pop + 4 * math.log2(1 + credits)
         key = name.lower()
-        if pop > best_people.get(key, (0.0, ""))[0]:
-            best_people[key] = (pop, name)
+        if score > best_people.get(key, (0.0, ""))[0]:
+            best_people[key] = (score, name)
         if scanned % 20000 == 0:
             print(f"[people] scanned {scanned} docs...")
     print(f"[people] done; scanned {scanned}, {len(best_people)} unique names.")
     people_sorted = sorted(best_people.values(), key=lambda e: e[0], reverse=True)[:PERSON_MAX]
-    media += [[TYPE_CODE["person"], "", name, round(10 + pop, 2)] for pop, name in people_sorted]
+    media += [[TYPE_CODE["person"], "", name, round(score, 2)] for score, name in people_sorted]
 
     genres_cursor = db.get_collection("autocomplete_entries").find(
         {"scope": "media", "type": "genre"},

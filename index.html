@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Movie App - Astra DB</title>
 
   <style>
@@ -1452,6 +1452,44 @@
       background: rgba(148, 163, 184, 0.18) !important;
     }
 
+    /* Only tabs and Search are blue; Lists/Login stay neutral. */
+    html .watchlist-btn,
+    html .headerAuth #btn-login {
+      background: rgba(255, 255, 255, 0.07);
+      border: 1px solid var(--border-soft);
+      color: var(--text-muted);
+      box-shadow: none;
+      font-weight: 500;
+    }
+
+    html .watchlist-btn:hover,
+    html .headerAuth #btn-login:hover {
+      background: rgba(255, 255, 255, 0.14);
+      color: var(--text-main);
+      box-shadow: none;
+      transform: none;
+    }
+
+    html[data-theme='light'] .watchlist-btn,
+    html[data-theme='light'] .headerAuth #btn-login {
+      background: rgba(16, 24, 40, 0.05);
+      border-color: rgba(16, 24, 40, 0.16);
+      color: #475467;
+    }
+
+    /* Active tab is a quiet highlight so Search is the one loud blue button. */
+    html .headerTypes .button:not(.secondary) {
+      background: rgba(255, 255, 255, 0.18);
+      color: var(--text-main);
+      box-shadow: inset 0 -2px 0 rgba(255, 255, 255, 0.55);
+    }
+
+    html[data-theme='light'] .headerTypes .button:not(.secondary) {
+      background: rgba(16, 24, 40, 0.10);
+      color: #101828;
+      box-shadow: inset 0 -2px 0 rgba(16, 24, 40, 0.55);
+    }
+
     @media (max-width: 800px) {
       .app {
         display: block;
@@ -1534,10 +1572,12 @@
       }
 
       .modalBody {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
         padding: 20px;
         gap: 20px;
       }
+
+      .modalBody > * { min-width: 0; }
 
       .poster {
         max-width: 180px;
@@ -2019,12 +2059,10 @@
 
     html[data-theme='light'] .tab-button.active,
     html[data-theme='light'] .button,
-    html[data-theme='light'] .watchlist-btn,
     html[data-theme='light'] .search-submit-btn,
     html[data-theme='light'] .aiChatSendBtn,
     html[data-theme='light'] .aiChatToggle,
-    html[data-theme='light'] .aiChatBubble.user,
-    html[data-theme='light'] .headerAuth #btn-login {
+    html[data-theme='light'] .aiChatBubble.user {
       background: #0a84ff;
       border-color: rgba(10, 132, 255, 0.72);
       color: #fff;
@@ -2055,9 +2093,146 @@
     }
 
     @media (max-width: 640px) {
+      /* Phone layout: one flat column, full-width controls, no nested cards. */
+      .mobile-header { display: none; }
+
+      .app { padding: 8px; gap: 0; }
+
+      .main {
+        padding: 10px;
+        border-radius: 14px;
+        padding-bottom: 84px;
+      }
+
+      .mainHeader {
+        position: relative;
+        z-index: 110;
+        margin: 0 0 10px 0;
+        padding: 10px;
+      }
+
+      .results { background: var(--bg-1); }
+
+      .headerOneRow { gap: 10px; }
+
+      .headerBrandColumn {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        margin-right: 0;
+      }
+
+      .headerBrandColumn .theme-toggle-btn {
+        position: static;
+        width: 34px;
+        height: 34px;
+        flex: 0 0 auto;
+      }
+
+      .headerTitle { font-size: 22px; }
+
+      .headerTypes {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        margin: 0;
+        width: 100%;
+      }
+
+      .headerTypes .button,
+      .headerTypes .button.secondary {
+        height: 42px;
+        padding: 0 2px;
+        font-size: 12.5px;
+        white-space: normal;
+        line-height: 1.1;
+        text-align: center;
+      }
+
+      .tabBadge {
+        display: block;
+        margin: 2px auto 0;
+        min-width: 16px;
+        height: 16px;
+        line-height: 16px;
+        font-size: 10px;
+      }
+
+      .headerActions { padding: 0; width: 100%; }
+
+      .searchBox { width: 100%; box-sizing: border-box; }
+
+      .searchInputRow {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .searchBox .inputInline {
+        flex: 1 1 100% !important;
+        height: 38px;
+        font-size: 16px;
+      }
+
+      .vibe-btn,
+      .search-submit-btn,
+      .searchBox .settings-btn {
+        height: 38px;
+      }
+
+      .search-submit-btn { flex: 1 1 auto; }
+
+      .searchBox .settings-btn {
+        width: 42px;
+        margin: 0;
+      }
+
+      .vibePopover {
+        max-height: 60vh;
+        overflow-y: auto;
+      }
+
+      .summaryRow {
+        flex-wrap: wrap;
+        align-items: center;
+      }
+
+      /* Phones: no summary row until there is a search to describe. */
+      .summaryRow:has(#search-summary.is-empty) { display: none; }
+
+      .summaryRow .searchSummary {
+        flex: 1 1 100%;
+      }
+
+      .headerBrandColumn { flex-wrap: nowrap; gap: 6px; }
+      .headerBrandColumn .headerTitle { flex: 1 1 auto; min-width: 0; font-size: 20px; }
+      .headerBrandColumn .watchlist-btn,
+      .headerBrandColumn .headerAuth .button,
+      .headerBrandColumn .headerAuth .button.secondary {
+        height: 30px;
+        padding: 0 8px;
+        font-size: 11.5px;
+        white-space: nowrap;
+        margin: 0;
+      }
+      .headerBrandColumn .headerAuth { gap: 4px; }
+      .headerBrandColumn .headerAuthActions { gap: 4px; }
+      .headerBrandColumn .theme-toggle-btn { width: 30px; height: 30px; }
+
+      /* Phone modal: full-screen sheet, tables that wrap instead of widening it. */
+      .modalOverlay { padding: 0; }
+      .modal { height: 100%; max-height: 100%; border-radius: 0; overflow-x: hidden; }
+      .modalHeader { padding: 14px 16px 0 16px; }
+      .modalBody { padding: 14px 16px 24px; gap: 16px; }
+      .modal table { table-layout: auto; width: 100%; }
+      .modal td, .modal th { overflow-wrap: anywhere; word-break: break-word; }
+      .modal table td:first-child { width: 55%; }
+      .poster { max-width: 150px; }
+
       .aiChatToggle {
         right: 12px;
-        bottom: 12px;
+        bottom: calc(12px + env(safe-area-inset-bottom));
+        width: 48px;
+        height: 48px;
+        font-size: 20px;
       }
 
       .aiChatPanel {
@@ -2133,7 +2308,7 @@
         <div class="summaryRow">
           <div id="search-summary" class="searchSummary" aria-live="polite">Discovering popular movies.</div>
           <button id="clear-all-btn" class="clearAllBtn" type="button" hidden>Clear all</button>
-          <button id="watchlist-btn" class="watchlist-btn" type="button" aria-label="My Lists" title="My Lists">Lists</button>
+          <button id="watchlist-btn" class="watchlist-btn" type="button" aria-label="My Intersect" title="My Intersect"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-8 8-8s8 3.6 8 8"/></svg></button>
           <div id="auth-container" class="headerAuth">
             <div class="headerAuthActions">
               <button id="btn-login" class="button" style="display: none;">Login</button>
@@ -2235,8 +2410,8 @@
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="watchlistModalTitle" style="max-width: 800px;">
       <div class="modalHeader">
         <div>
-          <h2 id="watchlistModalTitle" style="margin:0;">My Lists</h2>
-          <div class="subtle" style="font-size: 13px; margin-top: 4px;">Your saved movies, shows, and games</div>
+          <h2 id="watchlistModalTitle" style="margin:0;">My Intersect</h2>
+          <div class="subtle" style="font-size: 13px; margin-top: 4px;">Your lists, ratings, and recommendations</div>
         </div>
         <button id="watchlistModalClose" class="modalClose" type="button">Close</button>
       </div>

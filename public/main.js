@@ -880,6 +880,7 @@ function updateSearchSummary() {
   }
 
   summaryEl.textContent = parts.join(' • ');
+  summaryEl.classList.toggle('is-empty', !hasActive);
 }
 
 document.getElementById('clear-all-btn')?.addEventListener('click', clearAllSearch);
@@ -1898,6 +1899,93 @@ function loadWatchlistModal() {
   });
 }
 
+const REC_LIST_WEIGHTS = { watchlist: 0.4, wishlist: 0.4, want_to_read: 0.4, favorites: 0.9, watched: 0.3, watching: 0.3, played: 0.3, owned: 0.3, want_to_play: 0.4, reading: 0.4, read: 0.3 };
+
+// Turns a user's ratings and lists into weighted seeds: ratings (0-10) map to -1..+1 around 5,
+// list membership is a softer positive signal. A rating always wins over list membership.
+function buildRecommendationSeeds(userData, tabType) {
+  const weights = new Map();
+  const lists = userData?.lists?.[tabType] || {};
+  for (const [listName, ids] of Object.entries(lists)) {
+    const w = REC_LIST_WEIGHTS[listName] ?? 0.3;
+    (ids || []).forEach((id) => weights.set(String(id), Math.max(weights.get(String(id)) || 0, w)));
+  }
+  for (const [id, r] of Object.entries(userData?.ratings?.[tabType] || {})) {
+    const rating = Number(r?.rating);
+    if (Number.isFinite(rating)) weights.set(String(id), Math.max(-1, Math.min(1, (rating - 5) / 4)));
+  }
+  const seeds = [...weights].map(([id, weight]) => ({ id, weight })).filter((s) => Math.abs(s.weight) >= 0.1);
+  return { seeds, exclude: [...weights.keys()] };
+}
+
+async function loadRecommendations(tabType, container) {
+  const userId = localStorage.getItem('user_id');
+  const slot = container.querySelector('#recommendations-slot');
+  if (!slot || !userId) return;
+  const userData = await getUserData();
+  const { seeds, exclude } = buildRecommendationSeeds(userData, tabType);
+  if (!seeds.some((s) => s.weight > 0)) {
+    slot.innerHTML = '<p style="padding: 12px; text-align: center; color: #cbd5e1;">Rate or save a few items to get recommendations.</p>';
+    return;
+  }
+  try {
+    const res = await fetch('/.netlify/functions/astra?action=recommend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content_type: tabType, seeds, exclude, limit: 12 })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    // The user may have switched tabs while this was loading.
+    if (!document.body.contains(slot)) return;
+    const results = data.results || [];
+    if (!results.length) {
+      slot.innerHTML = '<p style="padding: 12px; text-align: center; color: #cbd5e1;">No recommendations yet.</p>';
+      return;
+    }
+    const modalType = ['tvshow', 'boardgame', 'book'].includes(tabType) ? tabType : 'movie';
+    slot.innerHTML = results.map((m) => {
+      const title = m.title || m.name || 'Unknown';
+      const img = m.poster_path ? `https://image.tmdb.org/t/p/w185${m.poster_path}` : (m.cover_url || m.image || m.thumbnail || '');
+      const posterStyle = img
+        ? `background-image: url('${escapeHtml(img)}'); background-size: cover; background-position: center;`
+        : 'background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);';
+      const year = m.release_year || String(m.release_date || m.first_air_date || '').slice(0, 4);
+      return `<div class="watchlist-modal-item" data-item-id="${escapeHtml(String(m.id))}" data-content-type="${modalType}" style="display: flex; gap: 12px; padding: 12px; border: 1px solid #475569; border-radius: 8px; margin-bottom: 12px; align-items: flex-start; cursor: pointer;">
+        <div style="width: 60px; height: 90px; min-width: 60px; border-radius: 4px; ${posterStyle}; border: 1px solid #64748b;"></div>
+        <div style="flex: 1; min-width: 0;">
+          <strong style="display: block;">${escapeHtml(title)}${year ? ` <span style="font-weight:400; color:#94a3b8;">(${escapeHtml(String(year))})</span>` : ''}</strong>
+          ${m.because ? `<small style="color: #94a3b8;">Because you liked ${escapeHtml(m.because)}</small>` : '<small style="color: #94a3b8;">Matches your overall taste</small>'}
+        </div>
+      </div>`;
+    }).join('');
+    bindWatchlistItemClicks(slot);
+  } catch (e) {
+    console.error('[recommendations]', e);
+    slot.innerHTML = '<p style="padding: 12px; text-align: center; color: #cbd5e1;">Could not load recommendations.</p>';
+  }
+}
+
+function bindWatchlistItemClicks(root) {
+  root.querySelectorAll('.watchlist-modal-item').forEach((el) => {
+    el.addEventListener('mouseenter', () => {
+      el.style.borderColor = '#64748b';
+      el.style.backgroundColor = 'rgba(59, 130, 246, 0.08)';
+    });
+    el.addEventListener('mouseleave', () => {
+      el.style.borderColor = '#475569';
+      el.style.backgroundColor = 'transparent';
+    });
+    el.addEventListener('click', () => {
+      const itemId = el.getAttribute('data-item-id');
+      const contentType = el.getAttribute('data-content-type') || 'movie';
+      if (!itemId) return;
+      closeWatchlistModal();
+      openMovieModal(itemId, contentType);
+    });
+  });
+}
+
 function displayWatchlistContent(tabType, watchlists, ratingsData, itemMetadata = {}) {
   console.log('[displayWatchlistContent] CALLED with tabType:', tabType);
   console.log('[displayWatchlistContent] watchlists:', watchlists);
@@ -1983,31 +2071,16 @@ function displayWatchlistContent(tabType, watchlists, ratingsData, itemMetadata 
     });
   }
   
+  if (['movie', 'tvshow', 'boardgame', 'book'].includes(tabType)) html += '<h3 style="margin: 24px 0 12px 0; color: #e2e8f0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.5px;">Recommended for you</h3>';
+  if (['movie', 'tvshow', 'boardgame', 'book'].includes(tabType)) html += '<div id="recommendations-slot"><p style="padding: 12px; text-align: center; color: #94a3b8;">Finding recommendations…</p></div>';
   html += '</div>';
   
   console.log('[displayWatchlistContent] setting innerHTML, html length:', html.length);
   content.innerHTML = html;
   console.log('[displayWatchlistContent] innerHTML set successfully');
 
-  const clickItems = content.querySelectorAll('.watchlist-modal-item');
-  clickItems.forEach(el => {
-    el.addEventListener('mouseenter', () => {
-      el.style.borderColor = '#64748b';
-      el.style.backgroundColor = 'rgba(59, 130, 246, 0.08)';
-    });
-    el.addEventListener('mouseleave', () => {
-      el.style.borderColor = '#475569';
-      el.style.backgroundColor = 'transparent';
-    });
-    el.addEventListener('click', () => {
-      const itemId = el.getAttribute('data-item-id');
-      const contentType = el.getAttribute('data-content-type') || 'movie';
-      if (!itemId) return;
-
-      closeWatchlistModal();
-      openMovieModal(itemId, contentType);
-    });
-  });
+  bindWatchlistItemClicks(content);
+  if (['movie', 'tvshow', 'boardgame', 'book'].includes(tabType)) loadRecommendations(tabType, content);
 }
 
 // BGG Login/Logout button handlers
@@ -4327,3 +4400,25 @@ loadSettings();
 
 // Handle OAuth callback from TMDB
 handleTmdbCallback();
+
+// On phones, move Intersect/Login into the header's top row so they don't push the grid down.
+(function () {
+  const mq = window.matchMedia('(max-width: 640px)');
+  const place = () => {
+    const brand = document.querySelector('.headerBrandColumn');
+    const row = document.querySelector('.summaryRow');
+    const lists = document.getElementById('watchlist-btn');
+    const auth = document.getElementById('auth-container');
+    const toggle = document.getElementById('theme-toggle-btn');
+    if (!brand || !row || !lists || !auth || !toggle) return;
+    if (mq.matches) {
+      brand.insertBefore(lists, toggle);
+      brand.insertBefore(auth, toggle);
+    } else {
+      row.appendChild(lists);
+      row.appendChild(auth);
+    }
+  };
+  place();
+  mq.addEventListener('change', place);
+})();

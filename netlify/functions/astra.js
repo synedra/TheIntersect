@@ -653,13 +653,20 @@ export async function handler(event) {
 
           let totalResults = 0;
 
+        // Keyword chips (e.g. "based on novel or book") are rank-searched by meaning within the tagged set:
+        // a plain tag filter sorted by popularity returns only a thin slice of large tags.
+        const keywordVector = !query && keywordList.length > 0 && !isBoardGameSearch && !isBookSearch && !hasProviderFilters;
+        if (keywordVector) query = keywordList.join(', ');
+        // Sentence-like queries ("movies that will make me cry") describe a vibe, not a title.
+        const descriptiveQuery = keywordVector || qs.vibe === 'true' || query.trim().split(/\s+/).length >= 4;
+
         if (query && query.length >= 2) {
              
              // PRIORITY #2: Exact Title Match (Text Search)
              // User request: "Don't do a similar search if you have an exact match."
              // Note: Board games are only searched by _id from autocomplete (PRIORITY #1)
              let exactMatches = [];
-             for(const c of collections) {
+             for(const c of (keywordVector ? [] : collections)) {
                  // Skip board games - they're handled by _id search in PRIORITY #1
                  if (c.type === 'boardgame') continue;
                  
@@ -726,7 +733,7 @@ export async function handler(event) {
              const titleMatchesPromise = (async () => {
                try {
                  const mediaTypes = new Set(collections.filter(c => c.type === 'movie' || c.type === 'tv').map(c => c.type));
-                 if (qs.vibe === 'true' || mediaTypes.size === 0) return [];
+                 if (descriptiveQuery || mediaTypes.size === 0) return [];
                  const ac = await handler({ queryStringParameters: { action: 'autocomplete', query, scope: 'media', limit: '10' } });
                  const hits = (JSON.parse(ac.body).results || []).filter(h => mediaTypes.has(h.type));
                  const rows = await Promise.all(collections.filter(c => mediaTypes.has(c.type)).map(async (c) => {
@@ -746,7 +753,21 @@ export async function handler(event) {
              })();
 
              const queryEmbedding = await generateEmbedding(query);
-             const vectorResults = await queryCollections(db, collections, finalFilter, { sort: { $vector: queryEmbedding }, limit: vectorLimit, includeSimilarity: true }, limit);
+             let vectorResults = [];
+             // The stored vectors lean on the title text, so a descriptive query surfaces obscure titles that merely
+             // echo its words. Prefer reasonably well-known titles first, and fall back to the whole catalogue.
+             if (descriptiveQuery && !isBoardGameSearch && !isBookSearch) {
+               const popularFilter = Object.keys(finalFilter).length > 0 ? { $and: [finalFilter, { popularity: { $gte: 12 } }] } : { popularity: { $gte: 12 } };
+               try {
+                 vectorResults = await Promise.race([
+                   queryCollections(db, collections, popularFilter, { sort: { $vector: queryEmbedding }, limit: vectorLimit, includeSimilarity: true }, limit),
+                   new Promise((resolve) => setTimeout(() => resolve([]), 8000))
+                 ]);
+               } catch (e) { vectorResults = []; }
+             }
+             if (vectorResults.length < 20) {
+               vectorResults = await queryCollections(db, collections, finalFilter, { sort: { $vector: queryEmbedding }, limit: vectorLimit, includeSimilarity: true }, limit);
+             }
              console.log("Did a vector search with embedding for query:", query);
              const titleMatches = await titleMatchesPromise;
 
@@ -1798,6 +1819,115 @@ export async function handler(event) {
         const finalResults = allSimilarResults.slice(0, limit).map(item => ({ ...item, id: item._id }));
 
         return { statusCode: 200, body: JSON.stringify({ results: finalResults }) };
+      }
+
+      // Taste-based recommendations. The caller supplies weighted seed items
+      // (positive = liked/wanted, negative = disliked); the same endpoint can later be
+      // fed seeds from friends' ratings for social recommendations.
+      case "recommend": {
+        let reqBody = {};
+        try { reqBody = JSON.parse(event.body || '{}'); } catch (_) { /* fall through to validation */ }
+        const recType = ['movie', 'tvshow', 'boardgame', 'book'].includes(reqBody.content_type) ? reqBody.content_type : 'movie';
+        const recLimit = Math.min(parseInt(reqBody.limit) || 12, 30);
+        const rawSeeds = (Array.isArray(reqBody.seeds) ? reqBody.seeds : [])
+          .map(s => ({ id: String(s?.id ?? ''), weight: Number(s?.weight) }))
+          .filter(s => s.id && Number.isFinite(s.weight) && s.weight !== 0);
+        if (rawSeeds.length === 0) return { statusCode: 200, body: JSON.stringify({ results: [], reason: 'no_seeds' }) };
+
+        const collInfo = {
+          movie: { name: 'movies2026', type: 'movie' },
+          tvshow: { name: 'tvshows2026', type: 'tv' },
+          boardgame: { name: 'bgg_board_games', type: 'boardgame', keyspace: 'boardgames' },
+          book: { name: 'books2026', type: 'book' }
+        }[recType];
+        const coll = getCollection(collInfo);
+        const docKey = (d) => String(recType === 'boardgame' ? (d.bggid ?? d._id) : d._id);
+        const docTitle = (d) => d.title || d.name || '';
+
+        const byWeight = [...rawSeeds].sort((a, b) => b.weight - a.weight);
+        const positives = byWeight.filter(s => s.weight > 0).slice(0, 30);
+        const negatives = byWeight.filter(s => s.weight < 0).slice(-10);
+        const picked = [...positives, ...negatives];
+        const pickedIds = picked.map(s => s.id);
+        const idFilter = recType === 'boardgame'
+          ? { $or: [{ bggid: { $in: pickedIds.map(Number).filter(Number.isFinite) } }, { _id: { $in: pickedIds } }] }
+          : { _id: { $in: pickedIds } };
+        const seedDocs = await coll.find(idFilter, { projection: { $vector: 1, title: 1, name: 1, bggid: 1 } }).toArray();
+        const docById = new Map(seedDocs.map(d => [docKey(d), d]));
+
+        const unit = (v) => {
+          const n = Math.sqrt(v.reduce((a, x) => a + x * x, 0));
+          return n ? v.map(x => x / n) : null;
+        };
+        let taste = null;
+        const seedQueries = [];
+        for (const s of picked) {
+          const d = docById.get(s.id);
+          const vec = d ? unit(toVectorArray(d.$vector) || []) : null;
+          if (!vec) continue;
+          if (!taste) taste = new Array(vec.length).fill(0);
+          // Dislikes push the profile away, but less strongly than likes pull it in.
+          const w = s.weight > 0 ? s.weight : s.weight * 0.5;
+          for (let i = 0; i < vec.length; i++) taste[i] += w * vec[i];
+          if (s.weight > 0) seedQueries.push({ vec, weight: s.weight, title: docTitle(d) });
+        }
+        taste = taste ? unit(taste) : null;
+        if (!taste) return { statusCode: 200, body: JSON.stringify({ results: [], reason: 'no_vectors' }) };
+
+        // Overall taste plus the strongest individual likes, so a multi-faceted
+        // profile (e.g. horror and romcoms) isn't averaged into mush.
+        const queries = [
+          { vec: taste, weight: 1.0, title: null },
+          ...seedQueries.slice(0, 3).map(q => ({ vec: q.vec, weight: 0.6 * Math.min(1, q.weight), title: q.title }))
+        ];
+        const exclude = new Set([...rawSeeds.map(s => s.id), ...(Array.isArray(reqBody.exclude) ? reqBody.exclude.map(String) : [])]);
+        const minVotes = recType === 'movie' || recType === 'tvshow' ? 25 : 0;
+
+        const hits = await Promise.all(queries.map(q =>
+          coll.find({}, { sort: { $vector: q.vec }, limit: 40, includeSimilarity: true, projection: { $vector: 0 } }).toArray()
+            .catch(() => [])
+        ));
+
+        const scored = new Map();
+        hits.forEach((docs, qi) => {
+          for (const d of docs) {
+            const key = docKey(d);
+            if (exclude.has(key) || (d.vote_count != null && Number(d.vote_count) < minVotes)) continue;
+            const contribution = queries[qi].weight * (d.$similarity || 0);
+            const entry = scored.get(key) || { doc: d, score: 0, bestSeed: null, bestSeedScore: 0 };
+            entry.score += contribution;
+            if (queries[qi].title && contribution > entry.bestSeedScore) {
+              entry.bestSeed = queries[qi].title;
+              entry.bestSeedScore = contribution;
+            }
+            scored.set(key, entry);
+          }
+        });
+
+        const ranked = [...scored.values()]
+          .map(e => ({ ...e, score: e.score + 0.03 * Math.log10(1 + Number(e.doc.vote_count || e.doc.usersrated || 0)) }))
+          .sort((a, b) => b.score - a.score);
+
+        // Diversify: no single seed (or the overall-taste query) may fill more than a
+        // third of the list on the first pass; leftovers backfill if sources run dry.
+        const perSourceCap = Math.max(2, Math.ceil(recLimit / 3));
+        const used = new Map();
+        const chosen = [];
+        const leftovers = [];
+        for (const e of ranked) {
+          const source = e.bestSeed || '__taste__';
+          if ((used.get(source) || 0) < perSourceCap) {
+            used.set(source, (used.get(source) || 0) + 1);
+            chosen.push(e);
+          } else {
+            leftovers.push(e);
+          }
+          if (chosen.length >= recLimit) break;
+        }
+        const results = [...chosen, ...leftovers].slice(0, recLimit)
+          .map(e => ({ ...e.doc, id: docKey(e.doc), content_type: collInfo.type, because: e.bestSeed }));
+
+        return { statusCode: 200, body: JSON.stringify({ results }) };
       }
 
       case "similar_books": {

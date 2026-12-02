@@ -94,7 +94,8 @@ def dump_entries(db, people_popularity: dict, dump_path: str) -> int:
                 continue
 
             score = float(doc.get("score") or 0)
-            if doc.get("type") == "person":
+            if doc.get("type") == "person" and score <= PERSON_BASE_SCORE:
+                # Legacy flat-score entries: fall back to people2026 popularity.
                 score = PERSON_BASE_SCORE + people_popularity.get(doc.get("searchName") or "", 0.0)
 
             row = {

@@ -33,6 +33,7 @@ MEDIA_COLLECTIONS = (
     ("tvshows2026", "tv"),
 )
 BOARDGAME_COLLECTION = "bgg_board_games"
+PEOPLE_COLLECTION = "people2026"
 TARGET_COLLECTION = "autocomplete_entries"
 
 
@@ -230,6 +231,43 @@ def collect_media_entries(source_collection, media_type: str, target_collection,
     print(f"[{media_type}] done; scanned {scanned} docs.")
 
 
+def person_score(popularity: float, credits: int) -> float:
+    # Popularity is a snapshot; log-scaled credit count rewards long careers.
+    return 10 + popularity + 4 * math.log2(1 + credits)
+
+
+def collect_people_entries(source_collection, target_collection, state: BuildState) -> None:
+    scanned = 0
+    for doc in source_collection.find({}, projection={"name": 1, "tmdb_id": 1, "popularity": 1, "cast_credit_count": 1, "crew_credit_count": 1}):
+        scanned += 1
+        name = normalize_text(doc.get("name"))
+        key = normalize_search_name(name)
+        if not key or key in state.seen_persons:
+            continue
+        state.seen_persons.add(key)
+
+        credits = int(to_score(doc.get("cast_credit_count"), 0) + to_score(doc.get("crew_credit_count"), 0))
+        score = person_score(to_score(doc.get("popularity"), 0), credits)
+        for scope in ("media", "all"):
+            row = build_doc(
+                item_type="person",
+                scope=scope,
+                item_id=str(doc.get("tmdb_id") or ""),
+                name=name,
+                score=score,
+                source="people",
+            )
+            if row:
+                state.batch.append(row)
+
+        if len(state.batch) >= 1500:
+            flush_batch(target_collection, state)
+        if scanned % 20000 == 0:
+            print(f"[people] scanned {scanned} docs...")
+
+    print(f"[people] done; scanned {scanned} docs.")
+
+
 def collect_boardgame_entries(source_collection, target_collection, state: BuildState) -> None:
     scanned = 0
     for doc in source_collection.find({}, projection={"$vector": 0}):
@@ -313,6 +351,8 @@ def main() -> None:
     state = BuildState(batch=[], seen_persons=set(), seen_genres=set())
 
     print("Collecting autocomplete entries from Astra...")
+    # People first so their credit-weighted scores win over cast_details copies.
+    collect_people_entries(media_db.get_collection(PEOPLE_COLLECTION), target_collection, state)
     for collection_name, media_type in MEDIA_COLLECTIONS:
         source = media_db.get_collection(collection_name)
         collect_media_entries(source, media_type, target_collection, state)
