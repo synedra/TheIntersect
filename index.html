@@ -2328,6 +2328,28 @@
     </div>
   </div>
 
+  <!-- Login Modal -->
+  <div id="loginModalOverlay" class="modalOverlay" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle" style="max-width: 400px;">
+      <div class="modalHeader">
+        <div>
+          <h2 id="loginModalTitle" style="margin:0;">Sign In</h2>
+          <div class="subtle" style="font-size: 13px; margin-top: 4px;">Choose your login method</div>
+        </div>
+        <button id="loginModalClose" class="modalClose" type="button">Close</button>
+      </div>
+      <div style="padding: 24px; display: flex; flex-direction: column; gap: 12px;">
+        <button id="btn-login-workday" class="button" type="button" style="margin: 0; display: flex; align-items: center; justify-content: center; gap: 8px; background: #667eea;">
+          <span>Workday</span>
+        </button>
+        <div style="text-align: center; color: #94a3b8; font-size: 13px;">or</div>
+        <button id="btn-login-tmdb" class="button" type="button" style="margin: 0; display: flex; align-items: center; justify-content: center; gap: 8px; background: #3b82f6;">
+          <span>TMDB</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <!-- Language Selection Modal -->
   <div id="languageModalOverlay" class="modalOverlay" aria-hidden="true">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="languageModalTitle" style="max-width: 600px;">

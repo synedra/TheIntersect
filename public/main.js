@@ -258,9 +258,64 @@ spinnerStyle.innerHTML = `
 document.head.appendChild(spinnerStyle);
 
 
+// ==================== WORKDAY LOGIN (OAuth 2.0 authorization code + PKCE) ====================
+
+const WORKDAY_AUTH_API = "/.netlify/functions/workday_auth";
+const WORKDAY_OAUTH_STATE_KEY = "workday_oauth_state";
+const WORKDAY_OAUTH_VERIFIER_KEY = "workday_oauth_verifier";
+// Workday's token response has no expires_in; Extend access tokens last 60 minutes.
+const WORKDAY_DEFAULT_TOKEN_LIFETIME_SECONDS = 3600;
+
+function clearWorkdaySessionState() {
+  localStorage.removeItem("workday_access_token");
+  localStorage.removeItem("workday_refresh_token");
+  localStorage.removeItem("workday_token_expires");
+  localStorage.removeItem("workday_user_id");
+  localStorage.removeItem("workday_username");
+  localStorage.removeItem("user_id");
+}
+
+function storeWorkdayTokens(tokens) {
+  const lifetimeSeconds = Number(tokens.expires_in) || WORKDAY_DEFAULT_TOKEN_LIFETIME_SECONDS;
+  localStorage.setItem("workday_access_token", tokens.access_token);
+  // Every refresh returns a new refresh token, and the old one stops working.
+  if (tokens.refresh_token) localStorage.setItem("workday_refresh_token", tokens.refresh_token);
+  localStorage.setItem("workday_token_expires", String(Date.now() + lifetimeSeconds * 1000));
+}
+
+let workdayRefreshInFlight = null;
+
+// Refresh tokens are single-use, so concurrent callers must share one request.
+function refreshWorkdayToken() {
+  if (workdayRefreshInFlight) return workdayRefreshInFlight;
+
+  workdayRefreshInFlight = (async () => {
+    const refreshToken = localStorage.getItem("workday_refresh_token");
+    if (!refreshToken) return false;
+    try {
+      const res = await fetch(`${WORKDAY_AUTH_API}?action=refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken })
+      });
+      if (!res.ok) return false;
+      storeWorkdayTokens(await res.json());
+      return true;
+    } catch (e) {
+      console.error("[Workday] Token refresh failed:", e);
+      return false;
+    }
+  })().finally(() => {
+    workdayRefreshInFlight = null;
+  });
+
+  return workdayRefreshInFlight;
+}
+
 const updateUI = async () => {
   const sessionId = localStorage.getItem("tmdb_session_id");
   const accountId = localStorage.getItem("tmdb_account_id");
+  const workdayAccessToken = localStorage.getItem("workday_access_token");
   const btnLogin = document.getElementById("btn-login");
   const btnLogout = document.getElementById("btn-logout");
   const userProfile = document.getElementById("user-profile");
@@ -299,6 +354,26 @@ const updateUI = async () => {
     } catch (e) {
         console.error("Error fetching account", e);
     }
+  } else if (workdayAccessToken) {
+    const tokenExpires = parseInt(localStorage.getItem("workday_token_expires") || "0", 10);
+    if (Date.now() > tokenExpires && !(await refreshWorkdayToken())) {
+      // The refresh window is over: the user has to sign in again.
+      clearWorkdaySessionState();
+      updateUI();
+      return;
+    }
+
+    const displayName = localStorage.getItem("workday_username") || "Workday User";
+    if (btnLogin) btnLogin.style.display = "none";
+    if (btnLogout) {
+      btnLogout.style.display = "inline-flex";
+      btnLogout.textContent = `Logout ${displayName}`;
+      btnLogout.title = `Logged in with Workday as ${displayName}`;
+    }
+    if (userProfile) {
+      userProfile.style.display = "none";
+      userProfile.innerHTML = "";
+    }
   } else {
     if (btnLogin) {
       btnLogin.style.display = "inline-flex";
@@ -331,7 +406,114 @@ const updateUI = async () => {
   }
 };
 
-const login = async () => {
+function setLoginModalOpen(open) {
+  const loginModalOverlay = document.getElementById("loginModalOverlay");
+  if (!loginModalOverlay) return;
+  loginModalOverlay.classList.toggle("open", open);
+  loginModalOverlay.setAttribute("aria-hidden", open ? "false" : "true");
+  document.body.style.overflow = open ? "hidden" : "";
+}
+
+// The Login button opens a chooser: Workday or TMDB.
+const login = () => setLoginModalOpen(true);
+
+const loginWithWorkday = async () => {
+  try {
+    const configRes = await fetch(`${WORKDAY_AUTH_API}?action=config`);
+    const config = await configRes.json();
+    if (!configRes.ok || !config.clientId) {
+      throw new Error(config.error || "Could not load the Workday configuration");
+    }
+
+    // 32 random bytes as hex = 64 characters (Workday wants 43 to 128).
+    const codeVerifier = Array.from(crypto.getRandomValues(new Uint8Array(32)))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    // The challenge is the base64url-encoded SHA-256 hash of the verifier.
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier));
+    const codeChallenge = btoa(String.fromCharCode(...new Uint8Array(hash)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+
+    // A second random value so the callback can tell the response belongs to this login.
+    const state = Array.from(crypto.getRandomValues(new Uint8Array(16)))
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    sessionStorage.setItem(WORKDAY_OAUTH_STATE_KEY, state);
+    sessionStorage.setItem(WORKDAY_OAUTH_VERIFIER_KEY, codeVerifier);
+
+    const params = new URLSearchParams({
+      response_type: 'code',
+      client_id: config.clientId,
+      // Must match a redirect URI registered on the Workday API client, character for character.
+      redirect_uri: window.location.origin,
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256'
+    });
+    // Without the alias Workday shows an extra "which tenant?" page.
+    if (config.tenantAlias) params.set('tenantAlias', config.tenantAlias);
+
+    window.location.href = `${config.authBaseUrl}/v1/authorize?${params}`;
+  } catch (e) {
+    console.error("[Workday] Login error:", e);
+    alert("Workday login failed: " + e.message);
+  }
+};
+
+const handleWorkdayCallback = async () => {
+  // Workday's docs show the code coming back in the URL fragment; accept the query string too.
+  const query = new URLSearchParams(window.location.search);
+  const params = (query.has('code') || query.has('error'))
+    ? query
+    : new URLSearchParams(window.location.hash.substring(1));
+
+  const code = params.get('code');
+  const error = params.get('error');
+  if (!code && !error) return;
+
+  const storedState = sessionStorage.getItem(WORKDAY_OAUTH_STATE_KEY);
+  const codeVerifier = sessionStorage.getItem(WORKDAY_OAUTH_VERIFIER_KEY);
+
+  // One use only: clear them, and the code in the address bar, whatever happens next.
+  sessionStorage.removeItem(WORKDAY_OAUTH_STATE_KEY);
+  sessionStorage.removeItem(WORKDAY_OAUTH_VERIFIER_KEY);
+  window.history.replaceState({}, document.title, `${window.location.origin}${window.location.pathname}`);
+
+  try {
+    if (error) throw new Error(params.get('error_description') || error);
+    if (!storedState || params.get('state') !== storedState) throw new Error('State mismatch');
+    if (!codeVerifier) throw new Error('Missing PKCE code verifier');
+
+    // The function holds the client secret, trades the code for tokens and asks Workday who this is.
+    const response = await fetch(`${WORKDAY_AUTH_API}?action=token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code,
+        redirect_uri: window.location.origin,
+        code_verifier: codeVerifier
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'Token exchange failed');
+    if (!data.worker?.id) throw new Error('Workday did not say who logged in');
+
+    storeWorkdayTokens(data);
+    localStorage.setItem('user_id', `workday_${data.worker.id}`);
+    localStorage.setItem('workday_user_id', data.worker.id);
+    localStorage.setItem('workday_username', data.worker.name || 'Workday User');
+    console.log(`[Workday] User authenticated: workday_${data.worker.id}`);
+
+    await updateUI();
+  } catch (e) {
+    console.error("[Workday] Callback error:", e);
+    alert("Workday login failed: " + e.message);
+  }
+};
+
+const loginWithTmdb = async () => {
   try {
       const completedFromPending = await tryCreateSessionFromPendingToken('manual-login');
       if (completedFromPending) {
@@ -350,22 +532,22 @@ const login = async () => {
 
 const logout = async () => {
   const sessionId = localStorage.getItem("tmdb_session_id");
-  if (sessionId) {
-      try {
-        await authFetchWithDebug("logout", `${TMDB_AUTH_API}?action=logout`, {
-            method: "POST",
-            body: JSON.stringify({ session_id: sessionId })
-        });
-      } catch (e) {
-          console.warn("Logout failed on server", e);
-      }
-      // Clear all user-related data
-      localStorage.removeItem("tmdb_session_id");
-      localStorage.removeItem("user_id");
-      localStorage.removeItem("tmdb_account_id");
-      localStorage.removeItem("tmdb_username");
-      console.log("[Logout] User data cleared");
-      updateUI();
+
+  // Clear both providers' local state first, so the click logs out even when
+  // there is no TMDB session (a Workday login) or the TMDB call is slow or fails.
+  clearTmdbSessionState();
+  clearWorkdaySessionState();
+  console.log("[Logout] User data cleared");
+  updateUI();
+
+  if (!sessionId) return;
+  try {
+    await authFetchWithDebug("logout", `${TMDB_AUTH_API}?action=logout`, {
+        method: "POST",
+        body: JSON.stringify({ session_id: sessionId })
+    });
+  } catch (e) {
+      console.warn("Logout failed on server", e);
   }
 };
 
@@ -426,7 +608,7 @@ const handleTmdbCallback = async () => {
 // User Data Helper Functions
 const getUserData = async (contentType = null) => {
   const userId = localStorage.getItem("user_id");
-  const username = localStorage.getItem("tmdb_username");
+  const username = localStorage.getItem("tmdb_username") || localStorage.getItem("workday_username");
 
   if (!userId) {
     console.warn("[getUserData] No user_id found");
@@ -1729,6 +1911,25 @@ if (btnLogin) {
 if (btnLogout) {
   btnLogout.addEventListener('click', logout);
 }
+
+// Login chooser modal
+const loginModalOverlay = document.getElementById('loginModalOverlay');
+
+document.getElementById('btn-login-workday')?.addEventListener('click', () => {
+  setLoginModalOpen(false);
+  loginWithWorkday();
+});
+
+document.getElementById('btn-login-tmdb')?.addEventListener('click', () => {
+  setLoginModalOpen(false);
+  loginWithTmdb();
+});
+
+document.getElementById('loginModalClose')?.addEventListener('click', () => setLoginModalOpen(false));
+
+loginModalOverlay?.addEventListener('click', (e) => {
+  if (e.target === loginModalOverlay) setLoginModalOpen(false);
+});
 
 if (themeToggleBtn) {
   themeToggleBtn.addEventListener('click', cycleThemeMode);
@@ -4398,8 +4599,9 @@ if (document.readyState === 'loading') {
 updateUI();
 loadSettings();
 
-// Handle OAuth callback from TMDB
+// Handle OAuth callback from TMDB or Workday
 handleTmdbCallback();
+handleWorkdayCallback();
 
 // On phones, move Intersect/Login into the header's top row so they don't push the grid down.
 (function () {
