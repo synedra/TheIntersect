@@ -86,6 +86,18 @@ jobs:
           if ep and not (ep.startswith("https://") and ep.endswith(".apps.astra.datastax.com")):
               print("ASTRA_DB_API_ENDPOINT PROBLEM: expected https://<id>-<region>.apps.astra.datastax.com")
               bad = True
+          if ep and not bad:
+              import socket
+              from urllib.parse import urlparse
+              host = urlparse(ep).hostname
+              try:
+                  socket.getaddrinfo(host, 443)
+                  print(f"ASTRA_DB_API_ENDPOINT host resolves: ok")
+              except socket.gaierror as e:
+                  print(f"ASTRA_DB_API_ENDPOINT PROBLEM: host {host} does not resolve ({e}). "
+                        "The database may be terminated/renamed, or the repo/environment variable "
+                        "ASTRA_DB_API_ENDPOINT overrides the secret with a stale value. Update it from the Astra dashboard.")
+                  bad = True
           sys.exit(1 if bad else 0)
           PY
 
