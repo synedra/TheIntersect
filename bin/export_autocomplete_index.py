@@ -160,6 +160,19 @@ def main() -> None:
         "boardgames": boardgames,
     }
 
+    # generatedAt changes every run; skip the write when the entries are
+    # unchanged so CI's diff guard can actually prevent no-op commits/deploys.
+    try:
+        with open(OUTPUT_PATH, encoding="utf-8") as fh:
+            existing = json.load(fh)
+    except (OSError, ValueError):
+        existing = None
+    if existing is not None:
+        existing["generatedAt"] = output["generatedAt"]
+        if existing == output:
+            print(f"Index unchanged ({len(media)} media + {len(boardgames)} boardgame entries); leaving {OUTPUT_PATH} untouched.")
+            return
+
     with open(OUTPUT_PATH, "w", encoding="utf-8") as fh:
         json.dump(output, fh, separators=(",", ":"), ensure_ascii=False)
 

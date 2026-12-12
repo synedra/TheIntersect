@@ -1433,11 +1433,17 @@ async function fetchAutocompleteSuggestions(query, signal) {
   if (autocompleteCache.has(cacheKey)) return autocompleteCache.get(cacheKey);
 
   const localRows = getLocalAutocompleteSuggestions(normalized);
-  if (localRows.length > 0) return localRows;
+  // A full local page needs no network round trip, but a thin one is exactly
+  // where fresh or niche entries hide (the in-browser index is capped by
+  // popularity), so fall through and let the server fill in what local misses.
+  if (localRows.length >= 10) return localRows;
 
   try {
     const data = await astraApi('autocomplete', { query: normalized, scope, limit: 10 }, { signal });
-    const rows = Array.isArray(data?.results) ? data.results : [];
+    const serverRows = Array.isArray(data?.results) ? data.results : [];
+
+    // Server rows are authoritative for ranking; local rows fill out the list.
+    const rows = mergeAutocompleteRows(serverRows, localRows, 10);
 
     // Only cache real matches — an empty result may just mean the database
     // was asleep, and must not stick for the rest of the session.
@@ -1455,7 +1461,7 @@ async function fetchAutocompleteSuggestions(query, signal) {
   } catch (error) {
     if (error?.name === 'AbortError') return [];
     console.error('[autocomplete] fetch failed:', error);
-    return [];
+    return localRows;
   }
 }
 
