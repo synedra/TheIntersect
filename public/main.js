@@ -1288,16 +1288,26 @@ function searchAutocompleteIndex(query, scope, limit = 10) {
 }
 
 function mergeAutocompleteRows(primary, secondary, limit = 10) {
-  const seen = new Set();
+  // Same-name adaptations (1995 vs 2026 "Pride and Prejudice") must survive the
+  // merge: dedupe by id when a row has one, falling back to type+name only for
+  // id-less rows (people/genres) or rows duplicating an id-bearing entry.
+  const seenIds = new Set();
+  const seenLooseNames = new Set();
   const out = [];
   for (const row of [...(primary || []), ...(secondary || [])]) {
     if (!row) continue;
+    const type = row.type || '';
+    const id = row.id != null && row.id !== '' ? String(row.id) : '';
     const name = String(row.name || row.title || '').toLowerCase();
     if (!name) continue;
-    const key = `${row.type || ''}:${name}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (id) {
+      if (seenIds.has(`${type}:${id}`)) continue;
+    } else {
+      if (seenLooseNames.has(`${type}:${name}`)) continue;
+      if (out.some((r) => (r.type || '') === type && String(r.name || r.title || '').toLowerCase() === name)) continue;
+    }
     out.push(row);
+    if (id) seenIds.add(`${type}:${id}`); else seenLooseNames.add(`${type}:${name}`);
     if (out.length >= limit) break;
   }
   return out;
@@ -1388,7 +1398,7 @@ function renderAutocompleteSuggestions(matches, suggestionsDiv) {
 
     return `
       <div class="resultItem ${index === selectedSuggestionIndex ? 'selected' : ''}" data-index="${index}" data-id="${item.id || item.movieId}" data-name="${escapeHtml(name)}" data-type="${type}">
-        <span>${escapeHtml(name)}</span>
+        <span>${escapeHtml(name)}${item.year ? ` (${escapeHtml(String(item.year))})` : ''}</span>
         <span class="suggestionType">${typeLabel}</span>
       </div>
     `;

@@ -1381,7 +1381,47 @@ export async function handler(event) {
             return { statusCode: 200, body: JSON.stringify(cachedPayload) };
           }
 
-          const returnAutocomplete = (payload) => {
+          // Many titles share a name (e.g. the numerous "Pride and Prejudice"
+          // adaptations); attach a year to movie/tv rows so the UI can tell them apart.
+          const enrichYears = async (results) => {
+            const movieIds = [];
+            const tvIds = [];
+            for (const r of results) {
+              if (r == null || r.id == null || r.id === '') continue;
+              const t = String(r.type || '');
+              if (t === 'movie') movieIds.push(r.id);
+              else if (t === 'tv' || t === 'tvshow') tvIds.push(r.id);
+            }
+            if (movieIds.length === 0 && tvIds.length === 0) return results;
+            const years = new Map();
+            const collectYears = async (collectionName, dateField, ids) => {
+              if (ids.length === 0) return;
+              const key = [...new Set(ids.flatMap((v) => Number.isFinite(Number(v)) && String(v).trim() !== '' ? [String(v), Number(v)] : [String(v)]))];
+              try {
+                const docs = await db.collection(collectionName)
+                  .find({ _id: { $in: key } }, { projection: { [dateField]: 1 }, limit: key.length })
+                  .toArray();
+                for (const d of docs) {
+                  const date = String(d[dateField] || '');
+                  if (date.length >= 4) years.set(String(d._id), date.slice(0, 4));
+                }
+              } catch (e) {
+                console.warn(`[autocomplete] year enrichment failed for ${collectionName}:`, e?.message || e);
+              }
+            };
+            await Promise.all([
+              collectYears('movies2026', 'release_date', movieIds),
+              collectYears('tvshows2026', 'first_air_date', tvIds),
+            ]);
+            for (const r of results) {
+              const year = years.get(String(r.id));
+              if (year) r.year = year;
+            }
+            return results;
+          };
+
+          const returnAutocomplete = async (payload) => {
+            payload.results = await enrichYears(payload.results || []);
             setCachedAutocomplete(cacheKey, payload);
             return { statusCode: 200, body: JSON.stringify(payload) };
           };
