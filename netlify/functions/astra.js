@@ -109,13 +109,28 @@ function isTokenWindowPrefixMatch(name, query) {
   return false;
 }
 
+// "Pride & Prejudice" and "Pride and Prejudice" are the same title to users.
+// Normalization strips "&", so also compare with "and" tokens removed from
+// both sides to make the two forms interchangeable.
+function stripAutocompleteAnd(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\band\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function getAutocompleteLexicalFlags(name, query) {
   const n = String(name || '').toLowerCase();
   const q = String(query || '').toLowerCase();
+  const nNoAnd = stripAutocompleteAnd(name);
+  const qNoAnd = stripAutocompleteAnd(query);
+  const fuzzy = qNoAnd.length >= AUTOCOMPLETE_MIN_QUERY_LEN;
   return {
-    starts: n.startsWith(q),
-    tokenPrefix: isTokenWindowPrefixMatch(n, q),
-    contains: n.includes(q)
+    starts: n.startsWith(q) || (fuzzy && nNoAnd.startsWith(qNoAnd)),
+    tokenPrefix: isTokenWindowPrefixMatch(n, q) || (fuzzy && isTokenWindowPrefixMatch(nNoAnd, qNoAnd)),
+    contains: n.includes(q) || (fuzzy && nNoAnd.includes(qNoAnd))
   };
 }
 
@@ -1482,11 +1497,19 @@ export async function handler(event) {
                 return autocompleteEntriesCollection.find(filter, { limit: 1000, projection }).toArray();
               }
             };
-            // Precise name-start lookup first. Only fall back to a single-token
-            // lookup when it finds nothing, and use the longest token: short
+            // Precise name-start lookup first, plus the and-stripped variant so
+            // "pride and prejudice" also reaches rows stored as "pride prejudice"
+            // (from "Pride & Prejudice"). Only fall back to a single-token
+            // lookup when both find nothing, and use the longest token: short
             // leading words like "the" match too many rows to scan.
             const nameKey = query.slice(0, 16).trim();
-            entryRows = await lookup(nameKey);
+            const nameKeys = [nameKey];
+            const queryNoAnd = stripAutocompleteAnd(query);
+            if (queryNoAnd && queryNoAnd !== query) nameKeys.push(queryNoAnd.slice(0, 16).trim());
+            entryRows = [];
+            for (const key of nameKeys) {
+              entryRows = entryRows.concat(await lookup(key));
+            }
             if (entryRows.length === 0) {
               const tokens = query.split(' ').filter((t) => t.length >= 4);
               tokens.sort((a, b) => b.length - a.length);
