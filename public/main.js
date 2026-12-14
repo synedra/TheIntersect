@@ -839,6 +839,7 @@ const DISCOVERY_CONTENT = {
 };
 
 const vibeSelection = new Set();
+const vibeGenreSelection = new Set();
 
 // Short chip labels embed poorly (and "Edge-of-your-seat" resembles titles), so each is
 // searched as a descriptive phrase.
@@ -884,7 +885,9 @@ function renderVibePopover() {
       <div class="vibeChips">
         ${group.items.map(item => group.kind === 'prompt'
           ? `<button type="button" class="vibeChip prompt" data-prompt="${escapeHtml(item)}">\u201C${escapeHtml(item)}\u201D</button>`
-          : `<button type="button" class="vibeChip" data-term="${escapeHtml(item)}" aria-pressed="${vibeSelection.has(item)}">${escapeHtml(item)}</button>`).join('')}
+          : group.kind === 'genre'
+            ? `<button type="button" class="vibeChip" data-genre="${escapeHtml(item)}" aria-pressed="${vibeGenreSelection.has(item)}">${escapeHtml(item)}</button>`
+            : `<button type="button" class="vibeChip" data-term="${escapeHtml(item)}" aria-pressed="${vibeSelection.has(item)}">${escapeHtml(item)}</button>`).join('')}
       </div>
     </div>`).join('');
 
@@ -903,13 +906,31 @@ function updateVibePreview() {
   const preview = document.getElementById('vibe-preview');
   const go = document.getElementById('vibe-go');
   const query = getVibeQuery();
-  if (preview) preview.textContent = query || 'Pick words above to build a search';
-  if (go) go.disabled = !query;
+  const genres = Array.from(vibeGenreSelection);
+  const parts = [...genres, ...(query ? [query] : [])];
+  if (preview) preview.textContent = parts.join(' + ') || 'Pick words above to build a search';
+  if (go) go.disabled = parts.length === 0;
 }
 
 let vibeQueryText = '';
 
+// Vibe genre chips are filters, not title text: a text search for "Comedy"
+// matches the one movie literally named that, while the genre filter browses
+// the whole genre. Mirrors addGenreFilter's rule of unpinning title-id filters.
+function applyVibeGenres() {
+  if (vibeGenreSelection.size === 0) return;
+  selectedFilters = selectedFilters.filter(f => f.type !== 'movie_id' && f.type !== 'boardgame_id');
+  for (const genre of vibeGenreSelection) {
+    if (!selectedFilters.some(f => f.type === 'genre' && f.name === genre)) {
+      selectedFilters.push({ type: 'genre', id: genre, name: genre });
+    }
+  }
+  vibeGenreSelection.clear();
+  renderChips();
+}
+
 function runVibeQuery(query) {
+  applyVibeGenres();
   vibeQueryText = query;
   const input = document.getElementById('searchInput');
   if (input) input.value = query;
@@ -1076,6 +1097,7 @@ document.getElementById('vibe-btn')?.addEventListener('click', () => {
     return;
   }
   vibeSelection.clear();
+  vibeGenreSelection.clear();
   renderVibePopover();
   pop.hidden = false;
   btn.setAttribute('aria-expanded', 'true');
@@ -1096,9 +1118,18 @@ document.getElementById('vibe-popover')?.addEventListener('click', (e) => {
     updateVibePreview();
     return;
   }
+  const genre = e.target.closest('[data-genre]');
+  if (genre) {
+    const value = genre.dataset.genre;
+    if (vibeGenreSelection.has(value)) vibeGenreSelection.delete(value);
+    else vibeGenreSelection.add(value);
+    genre.setAttribute('aria-pressed', String(vibeGenreSelection.has(value)));
+    updateVibePreview();
+    return;
+  }
   if (e.target.closest('#vibe-go')) {
     const query = getVibeQuery();
-    if (query) runVibeQuery(query);
+    if (query || vibeGenreSelection.size > 0) runVibeQuery(query);
   }
 });
 
