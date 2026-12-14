@@ -159,6 +159,39 @@ def create_autocomplete_documents(tv_details):
                 documents.append(doc)
     return documents
 
+def refresh_existing_popularity(collection, autocomplete_col, item, item_type):
+    """Refresh popularity/vote_count and the autocomplete score for an
+    already-ingested title. TMDB's changes feed ignores popularity/vote
+    movement, so titles ingested pre-release would otherwise stay frozen at
+    their old values. Discover payloads carry fresh values, so this costs no
+    extra API calls. $set only — a replace would drop the stored $vector."""
+    item_id = str(item.get('id'))
+    popularity = float(item.get('popularity') or 0)
+    vote_count = int(item.get('vote_count') or 0)
+    try:
+        collection.find_one_and_update(
+            {"_id": item_id},
+            {"$set": {"popularity": popularity, "vote_count": vote_count}},
+        )
+    except Exception as e:
+        print(f"⚠️  Error refreshing popularity for {item_type} {item_id}: {e}")
+    name = item.get('name') or item.get('title')
+    if not name:
+        return
+    search_name = normalize_search_name(name)
+    if len(search_name) < 2:
+        return
+    score = float(popularity + math.log10(max(1, vote_count)))
+    for scope in ("media", "all"):
+        try:
+            autocomplete_col.find_one_and_update(
+                {"_id": f"{scope}:{item_type}:{item_id}:{search_name}"},
+                {"$set": {"score": score}},
+            )
+        except Exception as e:
+            print(f"⚠️  Error refreshing autocomplete score for {item_type} {item_id}: {e}")
+
+
 def create_embedding_text(tv_details):
     parts = []
     parts.append(f"Title: {tv_details.get('name', '')}")
@@ -328,6 +361,7 @@ def process_single_day(collection, autocomplete_col, date, stats, seen_keys):
                 try:
                     existing = collection.find_one({"tmdb_id": tv_id})
                     if existing:
+                        refresh_existing_popularity(collection, autocomplete_col, tv_show, "tv")
                         pbar.set_postfix_str(f"⏭️  Exists")
                         stats['already_exists'] += 1
                         continue

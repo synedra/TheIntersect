@@ -26,7 +26,7 @@ on:
       lookback_days:
         description: "How many past days of releases to (re)crawl"
         required: false
-        default: "14"
+        default: "30"
       lookahead_days:
         description: "How many future days of releases to crawl"
         required: false
@@ -104,7 +104,7 @@ jobs:
       - name: Compute release crawl window
         id: window
         run: |
-          LOOKBACK="${{ github.event.inputs.lookback_days || '14' }}"
+          LOOKBACK="${{ github.event.inputs.lookback_days || '30' }}"
           LOOKAHEAD="${{ github.event.inputs.lookahead_days || '30' }}"
           echo "start=$(date -u -d "+${LOOKAHEAD} days" +%F)" >> "$GITHUB_OUTPUT"
           echo "end=$(date -u -d "-${LOOKBACK} days" +%F)" >> "$GITHUB_OUTPUT"
