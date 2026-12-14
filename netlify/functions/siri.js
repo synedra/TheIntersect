@@ -99,6 +99,8 @@ async function resolveTitle(qs) {
       media_id: String(r.id),
       title: r.title || r.name,
       year: String(r.release_date || r.first_air_date || '').slice(0, 4) || undefined,
+      // Ready-made for a Shortcuts "Choose from List" step.
+      label: `${r.title || r.name}${String(r.release_date || r.first_air_date || '').slice(0, 4) ? ` (${String(r.release_date || r.first_air_date || '').slice(0, 4)})` : ''} — ${r.content_type === 'tv' ? 'TV' : 'Movie'}`,
       _popularity: Number(r.popularity) || 0,
     }));
 
