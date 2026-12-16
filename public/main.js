@@ -404,6 +404,8 @@ const updateUI = async () => {
     if (bggProfile) bggProfile.style.display = "none";
     if (btnBggLogout) btnBggLogout.style.display = "none";
   }
+
+  renderSiriSetup();
 };
 
 function setLoginModalOpen(open) {
@@ -412,6 +414,86 @@ function setLoginModalOpen(open) {
   loginModalOverlay.classList.toggle("open", open);
   loginModalOverlay.setAttribute("aria-hidden", open ? "false" : "true");
   document.body.style.overflow = open ? "hidden" : "";
+}
+
+// ==================== SIRI / SHORTCUTS ====================
+// Personal voice-control tokens: the server mints one per TMDB account
+// (action=link), the user pastes it into the shared Shortcut once.
+const SIRI_API = '/.netlify/functions/siri';
+
+function renderSiriSetup() {
+  const el = document.getElementById('siri-setup-body');
+  if (!el) return;
+  const sessionId = localStorage.getItem('tmdb_session_id');
+  const token = localStorage.getItem('siri_token');
+
+  if (!sessionId) {
+    el.innerHTML = '<span class="subtle">Log in with TMDB, then enable Siri here to add to your watchlist or rate hands-free.</span>';
+    return;
+  }
+  if (!token) {
+    el.innerHTML = '<button id="siri-enable-btn" class="tab-button" type="button">Enable Siri / Shortcuts</button> ' +
+      '<span class="subtle">Creates your personal voice-control token.</span>';
+    document.getElementById('siri-enable-btn')?.addEventListener('click', linkSiri);
+    return;
+  }
+  el.innerHTML = `
+    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+      <code id="siri-token-field" style="background: rgba(148,163,184,0.15); padding: 6px 10px; border-radius: 6px; word-break: break-all; font-size: 12px;">${escapeHtml(token)}</code>
+      <button id="siri-copy-btn" class="tab-button" type="button">Copy</button>
+      <button id="siri-rotate-btn" class="tab-button" type="button">Regenerate</button>
+      <button id="siri-disable-btn" class="tab-button" type="button">Disable</button>
+    </div>
+    <div id="siri-setup-status" class="subtle" style="margin-top: 6px;">Paste this token into the shared "Watchlist This" / "Rate This" shortcuts (the Token text block at the top). Treat it like a password.</div>`;
+  document.getElementById('siri-copy-btn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(token);
+      const status = document.getElementById('siri-setup-status');
+      if (status) status.textContent = 'Copied!';
+    } catch (e) {
+      console.error('[siri] copy failed:', e);
+    }
+  });
+  document.getElementById('siri-rotate-btn')?.addEventListener('click', linkSiri);
+  document.getElementById('siri-disable-btn')?.addEventListener('click', unlinkSiri);
+}
+
+async function linkSiri() {
+  const status = document.getElementById('siri-setup-status');
+  const sessionId = localStorage.getItem('tmdb_session_id');
+  if (!sessionId) return;
+  try {
+    const resp = await fetch(`${SIRI_API}?action=link`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    localStorage.setItem('siri_token', data.token);
+    renderSiriSetup();
+    const statusAfter = document.getElementById('siri-setup-status');
+    if (statusAfter) statusAfter.textContent = `Linked as ${data.username}. Copy the token into your shortcuts.`;
+  } catch (e) {
+    console.error('[siri] link failed:', e);
+    if (status) status.textContent = `Couldn't enable Siri: ${e.message}`;
+  }
+}
+
+async function unlinkSiri() {
+  const token = localStorage.getItem('siri_token');
+  if (!token) return;
+  try {
+    await fetch(`${SIRI_API}?action=unlink`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Siri-Token': token },
+      body: '{}',
+    });
+  } catch (e) {
+    console.warn('[siri] unlink failed:', e);
+  }
+  localStorage.removeItem('siri_token');
+  renderSiriSetup();
 }
 
 // The Login button opens a chooser: Workday or TMDB.
